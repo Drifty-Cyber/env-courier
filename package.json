@@ -1,0 +1,12 @@
+{
+  "name": "env-courier",
+  "version": "0.1.0",
+  "description": "Move .env files between laptops through encrypted files. Local only, no dependencies.",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "node --test test/*.test.js"
+  }
+}
