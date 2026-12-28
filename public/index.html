@@ -4,17 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
 <title>env-courier</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230d6e66'/%3E%3Cpath d='M7 11.5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2z' fill='none' stroke='%23fff' stroke-width='1.8'/%3E%3Cpath d='M7.5 11.5 16 18l8.5-6.5' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='18' r='2.2' fill='%239ee6da'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header class="top">
-  <div class="brand"><span class="logo" aria-hidden="true"></span>env-courier</div>
-  <div class="top-right" id="topRight" hidden>
-    <button class="btn ghost" id="btnProjects" type="button">Projects</button>
-    <button class="btn ghost" id="btnTransfer" type="button">Transfer</button>
-    <button class="btn ghost" id="btnLock" type="button">Lock</button>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#0d6e66"/><path d="M7 11.5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2z" fill="none" stroke="#fff" stroke-width="1.8"/><path d="M7.5 11.5 16 18l8.5-6.5" fill="none" stroke="#fff" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/><circle cx="16" cy="18" r="2.2" fill="#9ee6da"/></svg>
+    <span class="brand-name">env-courier</span>
   </div>
+  <nav class="nav" id="topRight" aria-label="Main" hidden>
+    <button class="nav-btn" id="btnVault" type="button" aria-label="Vault" data-icon="vault"><span class="nav-label">Vault</span></button>
+    <button class="nav-btn" id="btnProjects" type="button" aria-label="Projects" data-icon="layers"><span class="nav-label">Projects</span></button>
+    <button class="nav-btn" id="btnTransfer" type="button" aria-label="Transfer" data-icon="swap"><span class="nav-label">Transfer</span></button>
+    <span class="nav-sep" aria-hidden="true"></span>
+    <button class="nav-btn" id="btnLock" type="button" data-icon="lock" aria-label="Lock"><span class="nav-label">Lock</span></button>
+  </nav>
 </header>
 <div id="toast" class="toast" role="status" hidden></div>
 <main id="root"></main>
