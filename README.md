@@ -66,4 +66,4 @@ Nothing is overwritten silently in either direction. If the same entry differs o
 
 Milestones 1 (vault, transfer), 2 (scan, restore into projects) and 3 (history, delete sync) are done.
 
- smarter merge when both laptops edited; optional direct Google Drive API.
+ A per-variable merge when both laptops edited the same file; naming scanned entries from their path; an optional direct Google Drive API.
