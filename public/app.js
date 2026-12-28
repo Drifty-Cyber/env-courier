@@ -117,7 +117,7 @@
   const pageHead = (ic, title, sub) => h('div', { class: 'page-head' }, h('div', { class: 'badge' }, icon(ic, 'lg')), h('div', {}, h('h2', {}, title), sub && h('p', {}, sub)));
 
   const state = {
-    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), mapping: {}, plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
+    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), mapping: {}, versions: null, trash: null, plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
     items: [], errors: [], search: '', selected: null, view: 'detail', // detail | form | transfer
     editing: null, revealed: null, transferResult: null, lastBundle: null,
   };
@@ -229,7 +229,7 @@
         if (it.project !== proj) { proj = it.project; listBox.append(h('div', { class: 'group-title' }, proj)); }
         listBox.append(h('button', {
           class: `item${state.selected === it.id && state.view === 'detail' ? ' active' : ''}`, type: 'button',
-          onclick: () => { state.selected = it.id; state.view = 'detail'; state.revealed = null; render(); },
+          onclick: () => { state.selected = it.id; state.view = 'detail'; state.revealed = null; state.versions = null; render(); },
         }, icon('file'), h('div', { class: 'txt' }, h('div', { class: 'n' }, it.name), h('div', { class: 's' }, `${it.dirName ? `${it.dirName}${it.relPath ? '/' + it.relPath : ''}/` : ''}${it.filename} · ${it.vars.length} ${it.vars.length === 1 ? 'var' : 'vars'}`))));
       }
     };
@@ -240,7 +240,11 @@
         h('div', { class: 'search' }, icon('search'), search),
         h('button', { class: 'btn primary', type: 'button', 'aria-label': 'Add an env file', onclick: () => { state.view = 'form'; state.editing = null; render(); } }, ib('plus', 'Add'))),
       state.errors.length > 0 && notice('warn', `${state.errors.length} file(s) in the vault could not be read.`),
-      listBox);
+      listBox,
+      h('hr', { class: 'divider' }),
+      h('button', { class: `btn ghost small${state.view === 'trash' ? ' active' : ''}`, type: 'button', onclick: async () => {
+        try { state.trash = (await api('GET', '/api/trash')).items; state.view = 'trash'; state.selected = null; render(); } catch (e) { toast(e.message); }
+      } }, ib('trash', 'Deleted entries')));
   }
 
   // ---------- detail ----------
@@ -322,8 +326,69 @@
       h('h3', {}, 'Put it back in a project'),
       h('div', { class: 'row' }, h('div', { class: 'grow' }, dirInput), h('button', { class: 'btn', type: 'button', onclick: () => doRestore(false) }, ib('tray', 'Restore here'))),
       h('p', { class: 'muted small' }, 'Writes the file into that folder. If a different file is already there, you will see which variable names differ and be asked first.'),
-      restoreOut);
+      restoreOut,
+      h('hr', { class: 'divider' }),
+      h('h3', {}, 'History'),
+      viewVersions(it));
     return h('div', { class: 'card' }, body);
+  }
+
+
+  // ---------- version history of one entry ----------
+  const KIND_LABEL = { earlier: 'earlier version', 'replaced-file': 'file replaced on disk' };
+  function viewVersions(it) {
+    const open = state.versions && state.versions.id === it.id;
+    const load = async () => {
+      try { state.versions = { id: it.id, items: (await api('GET', `/api/entries/${it.id}/versions`)).items }; render(); } catch (e) { toast(e.message); }
+    };
+    if (!open) {
+      return h('div', {}, h('p', { class: 'muted small' }, 'Every change and every file a restore replaced is kept here, encrypted, so you can go back.'),
+        h('button', { class: 'btn', type: 'button', onclick: load }, ib('archive', 'Show earlier versions')));
+    }
+    const items = state.versions.items;
+    if (!items.length) return empty('archive', 'No earlier versions', 'Edits and replaced files will appear here.', true);
+    return h('div', {}, items.map((v) => {
+      let armed = false;
+      const del = h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+        if (!armed) { armed = true; del.textContent = 'Click again to delete for good'; setTimeout(() => { armed = false; del.replaceChildren(...ib('trash', 'Delete')); }, 4000); return; }
+        try { await api('DELETE', `/api/entries/${it.id}/versions/${v.vid}`); await load(); toast('Version deleted for good'); } catch (e) { toast(e.message); }
+      } }, ib('trash', 'Delete'));
+      return h('div', { class: 'result' },
+        h('span', { class: `tag ${v.kind === 'earlier' ? 'mute' : 'warn'}` }, KIND_LABEL[v.kind] || v.kind),
+        h('b', {}, fmtDate(v.at)), h('span', { class: 'muted' }, `${v.vars.length} vars · ${v.size} bytes`),
+        v.sameAsCurrent ? h('span', { class: 'muted small' }, 'same as the current one') : diffView(v.diff, 'Restoring it would'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn small', type: 'button', disabled: v.sameAsCurrent ? true : undefined, onclick: async () => {
+            try { await api('POST', `/api/entries/${it.id}/versions/${v.vid}/restore`, {}); await refresh(); state.versions = null; state.revealed = null; render(); toast('Version restored (the one it replaced is in history)'); } catch (e) { toast(e.message); }
+          } }, ib('tray', 'Restore this version')),
+          h('button', { class: 'btn small', type: 'button', onclick: async () => {
+            try { const r = await api('GET', `/api/entries/${it.id}/versions/${v.vid}/content`, undefined, { blob: true }); save(r.blob, r.name || it.filename); } catch (e) { toast(e.message); }
+          } }, ib('download', 'Download')),
+          del));
+    }));
+  }
+
+  // ---------- deleted entries ----------
+  function viewTrash() {
+    const items = state.trash || [];
+    const reload = async () => { state.trash = (await api('GET', '/api/trash')).items; await refresh(); render(); };
+    return h('div', { class: 'card' },
+      pageHead('trash', 'Deleted entries', 'Deleting an entry moves it here, still encrypted. Bring it back, or delete it for good. Deleting also reaches your other laptop the next time you send and receive.'),
+      items.length === 0 ? empty('check', 'Nothing deleted', 'Deleted entries will appear here.', true)
+        : h('div', {}, items.map((t) => {
+          let armed = false;
+          const purge = h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+            if (!armed) { armed = true; purge.textContent = 'Click again to delete for good'; setTimeout(() => { armed = false; purge.replaceChildren(...ib('trash', 'Delete for good')); }, 4000); return; }
+            try { await api('DELETE', `/api/trash/${t.tid}`); await reload(); toast('Deleted for good'); } catch (e) { toast(e.message); }
+          } }, ib('trash', 'Delete for good'));
+          return h('div', { class: 'result' },
+            h('b', {}, t.name), h('span', { class: 'muted' }, t.project), h('code', {}, [t.dirName, t.relPath, t.filename].filter(Boolean).join('/')),
+            h('span', { class: 'muted small' }, `Deleted ${fmtDate(t.deletedAt)} · ${t.vars.length} vars`),
+            h('div', { class: 'row' },
+              h('button', { class: 'btn small', type: 'button', disabled: t.idTaken ? true : undefined, onclick: async () => {
+                try { const r = await api('POST', `/api/trash/${t.tid}/restore`, {}); await reload(); state.selected = r.id; state.view = 'detail'; render(); toast('Brought back'); } catch (e) { toast(e.message); }
+              } }, ib('tray', 'Bring it back')), purge));
+        })));
   }
 
   function diffView(d, lead) {
@@ -380,16 +445,37 @@
   // ---------- transfer ----------
   function resultList(res, kind) {
     const lines = [];
-    const push = (tag, cls, arr, text) => { for (const x of arr || []) lines.push(h('div', { class: 'result' }, h('span', { class: `tag ${cls}` }, tag), h('b', {}, x.name || x.id), x.project ? h('span', { class: 'muted' }, ` · ${x.project}`) : null, text && h('span', { class: 'muted' }, ` ${text}`))); };
-    if (kind === 'push') { push('sent', 'ok', res.sent); push('replaced', 'ok', res.replaced); push('same', 'mute', res.unchanged); }
-    else { push('added', 'ok', res.added); push('replaced', 'ok', res.replaced); push('same', 'mute', res.unchanged); }
-    for (const c of res.conflicts || []) {
-      const newer = kind === 'push' ? (c.localIsNewer ? 'Your copy is newer.' : 'The folder copy is newer.') : (c.incomingIsNewer ? 'Incoming is newer.' : 'Your copy is newer.');
-      lines.push(h('div', { class: 'result' }, h('span', { class: 'tag warn' }, 'differs'), h('b', {}, c.name), h('span', { class: 'muted' }, ` · ${c.project} · ${newer}`),
-        diffView(c.diff, null),
-        h('div', { class: 'row', }, h('button', { class: 'btn small', type: 'button', onclick: () => (kind === 'push' ? doPush([c.id]) : kind === 'pull' ? doPull([c.id]) : doImport([c.id])) }, kind === 'push' ? 'Overwrite the folder copy' : 'Take incoming (keeps mine in history)'))));
+    const push = (tag, cls, arr, text) => { for (const x of arr || []) lines.push(h('div', { class: 'result' }, h('span', { class: `tag ${cls}` }, tag), h('b', {}, x.name || x.id), x.project ? h('span', { class: 'muted' }, x.project) : null, text && h('span', { class: 'muted small' }, text))); };
+    if (kind === 'push') {
+      push('sent', 'ok', res.sent); push('replaced', 'ok', res.replaced);
+      push('deletion sent', 'ok', res.deletionsSent, 'The other laptop will delete it when it receives.');
+      push('removed from folder', 'ok', res.removedFromFolder);
+      push('same', 'mute', res.unchanged);
+      push('waiting', 'warn', res.pendingDelete, 'Deleted on the other laptop. Receive first to delete it here too.');
+    } else {
+      push('added', 'ok', res.added); push('replaced', 'ok', res.replaced);
+      push('deleted here', 'ok', res.deleted, 'Kept under Deleted entries.');
+      push('ignored', 'mute', res.ignoredDeleted, 'Already deleted here.');
+      push('same', 'mute', res.unchanged);
     }
-    for (const e of res.errors || []) lines.push(h('div', { class: 'result' }, h('span', { class: 'tag err' }, 'error'), e.name ? h('b', {}, `${e.name} `) : null, h('span', { class: 'muted' }, e.reason)));
+    const act = (id) => (kind === 'push' ? doPush([id]) : kind === 'pull' ? doPull([id]) : doImport([id]));
+    for (const c of res.conflicts || []) {
+      const k = c.kind || 'differs';
+      let msg; let btn;
+      if (k === 'deleted-elsewhere') { msg = 'Deleted on the other laptop, but you changed it here since.'; btn = 'Delete it here too (kept under Deleted)'; }
+      else if (k === 'edited-after-delete') {
+        if (kind === 'push') { msg = 'Deleted on the other laptop, but changed here since.'; btn = 'Keep mine (cancels the deletion there)'; }
+        else { msg = 'You deleted this, but it was changed on the other laptop since.'; btn = 'Bring it back'; }
+      } else if (k === 'folder-edited-after-delete') { msg = 'You deleted this, but the folder copy was changed later.'; btn = 'Delete it from the folder anyway'; }
+      else {
+        msg = kind === 'push' ? (c.localIsNewer ? 'Your copy is newer.' : 'The folder copy is newer.') : (c.incomingIsNewer ? 'Incoming is newer.' : 'Your copy is newer.');
+        btn = kind === 'push' ? 'Overwrite the folder copy' : 'Take incoming (keeps mine in history)';
+      }
+      lines.push(h('div', { class: 'result' }, h('span', { class: 'tag warn' }, k === 'differs' ? 'differs' : 'deleted'), h('b', {}, c.name), h('span', { class: 'muted' }, c.project), h('span', { class: 'muted small' }, msg),
+        k === 'differs' && c.diff && diffView(c.diff, null),
+        h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => act(c.id) }, btn))));
+    }
+    for (const e of res.errors || []) lines.push(h('div', { class: 'result' }, h('span', { class: 'tag err' }, 'error'), e.name ? h('b', {}, e.name) : null, h('span', { class: 'muted small' }, e.reason)));
     if (!lines.length) lines.push(h('div', { class: 'muted' }, 'Nothing to do.'));
     return h('div', {}, lines);
   }
@@ -547,7 +633,7 @@
   // ---------- shell ----------
   function render() {
     topRight.hidden = !state.unlocked;
-    for (const [id, views] of [['btnVault', ['detail', 'form']], ['btnProjects', ['projects']], ['btnTransfer', ['transfer']]]) {
+    for (const [id, views] of [['btnVault', ['detail', 'form', 'trash']], ['btnProjects', ['projects']], ['btnTransfer', ['transfer']]]) {
       document.getElementById(id).classList.toggle('active', views.includes(state.view));
     }
     if (state.initialized === null) { root.replaceChildren(h('div', { class: 'card center' }, 'Loading')); return; }
@@ -556,7 +642,7 @@
       topRight.hidden = true; return;
     }
     if (!state.unlocked) { root.replaceChildren(viewUnlock()); document.getElementById('pass')?.focus(); return; }
-    const main = state.view === 'form' ? viewForm() : state.view === 'transfer' ? viewTransfer() : state.view === 'projects' ? viewProjects() : viewDetail();
+    const main = state.view === 'form' ? viewForm() : state.view === 'trash' ? viewTrash() : state.view === 'transfer' ? viewTransfer() : state.view === 'projects' ? viewProjects() : viewDetail();
     root.replaceChildren(h('div', { class: 'layout' }, viewSide(), main));
   }
 

@@ -239,6 +239,36 @@ function createApp({
       return json(res, 201, vault.add(parseEntryInput(b, true)));
     }
 
+    const vm = /^\/api\/entries\/([0-9a-f]{32})\/versions(?:\/([A-Za-z0-9-]{10,90})(?:\/(content|restore))?)?$/.exec(p);
+    if (vm) {
+      const [, id, vid, sub] = vm;
+      if (!vid && method === 'GET') return json(res, 200, { items: vault.versions(id) });
+      if (vid && sub === 'content' && method === 'GET') {
+        const { filename, content } = vault.versionContent(id, vid);
+        return send(res, 200, content, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="${filename}"` });
+      }
+      if (vid && sub === 'restore' && method === 'POST') {
+        await jsonBody(req);
+        return json(res, 200, vault.restoreVersion(id, vid));
+      }
+      if (vid && !sub && method === 'DELETE') {
+        vault.deleteVersion(id, vid);
+        return json(res, 200, { ok: true });
+      }
+    }
+    if (method === 'GET' && p === '/api/trash') return json(res, 200, { items: vault.trash() });
+    const tm = /^\/api\/trash\/([0-9a-f]{32}-deleted-\d{10,16})(?:\/(restore))?$/.exec(p);
+    if (tm) {
+      if (tm[2] && method === 'POST') {
+        await jsonBody(req);
+        return json(res, 200, vault.restoreTrash(tm[1]));
+      }
+      if (!tm[2] && method === 'DELETE') {
+        vault.purgeTrash(tm[1]);
+        return json(res, 200, { ok: true });
+      }
+    }
+
     const m = /^\/api\/entries\/([0-9a-f]{32})(?:\/(content|restore))?$/.exec(p);
     if (m) {
       const id = m[1];

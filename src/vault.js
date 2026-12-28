@@ -12,6 +12,7 @@ const {
   MAGIC_ENTRY,
   MAGIC_BUNDLE,
   MAGIC_CHECK,
+  MAGIC_TOMB,
   DEFAULT_LOG2N,
   sha256Hex,
   randomId,
@@ -22,6 +23,9 @@ const MAX_ENTRIES = 5000;
 const MAX_ENTRY_FILE = 2 * 1024 * 1024; // encrypted entry file on disk
 const ID_RE = /^[0-9a-f]{32}$/;
 const ENTRY_FILE_RE = /^[0-9a-f]{32}\.ecv$/;
+const TOMB_FILE_RE = /^[0-9a-f]{32}\.ecd$/;
+const RESTORE_BACKUP_RE = /^restore-(\d{10,16})-[0-9a-f]{32}$/;
+const DELETED_RE = /^([0-9a-f]{32})-deleted-(\d{10,16})$/;
 const FILENAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
@@ -238,6 +242,27 @@ function sameEntry(a, b) {
   );
 }
 
+// A deletion marker. It says "this entry, as of this content, was deleted".
+function validateTomb(t) {
+  if (!t || typeof t !== 'object' || t.v !== 1) throw new VaultError('Unknown deletion marker format', 'FORMAT');
+  if (typeof t.id !== 'string' || !ID_RE.test(t.id)) throw new VaultError('Bad entry id', 'FORMAT');
+  if (!isIso(t.deletedAt) || !isIso(t.entryUpdatedAt)) throw new VaultError('Bad timestamps', 'FORMAT');
+  if (typeof t.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(t.sha256)) throw new VaultError('Bad hash', 'FORMAT');
+  const label = (v) => (typeof v === 'string' ? v.slice(0, 100).replace(/[\u0000-\u001f\u007f]/g, '') : '');
+  return {
+    v: 1, id: t.id, deletedAt: new Date(t.deletedAt).toISOString(), entryUpdatedAt: new Date(t.entryUpdatedAt).toISOString(),
+    sha256: t.sha256, name: label(t.name), project: label(t.project),
+  };
+}
+
+// True when the deletion marker `t` covers entry version `e`: that exact version or an
+// older one (copies keep their timestamp). Anything with a newer timestamp, including an
+// undelete or an edit made after the deletion, is a later decision and is never overridden
+// silently.
+function covers(t, e) {
+  return e.updatedAt <= t.entryUpdatedAt;
+}
+
 function meta(p) {
   const content = Buffer.from(p.contentB64, 'base64');
   return {
@@ -384,8 +409,10 @@ function scanTree(root, limits = {}) {
 }
 
 class Vault {
-  constructor(home, { log2N = DEFAULT_LOG2N, scanLimits = {} } = {}) {
+  constructor(home, { log2N = DEFAULT_LOG2N, scanLimits = {}, historyKeep = 30 } = {}) {
     this.home = home;
+    this.historyKeep = historyKeep;
+    this.tombDir = path.join(home, 'tombstones');
     this.scanLimits = scanLimits;
     this.log2N = log2N;
     this.entriesDir = path.join(home, 'entries');
@@ -394,6 +421,7 @@ class Vault {
     this.crypter = null;
     fs.mkdirSync(this.entriesDir, { recursive: true });
     fs.mkdirSync(this.historyDir, { recursive: true });
+    fs.mkdirSync(this.tombDir, { recursive: true });
   }
 
   get initialized() {
@@ -459,11 +487,53 @@ class Vault {
     atomicWrite(this._file(p.id), c.encrypt(MAGIC_ENTRY, Buffer.from(JSON.stringify(p), 'utf8')));
   }
 
+  // Keeps the current encrypted version in history/ before it is changed.
   _archive(id) {
     const f = this._file(id);
-    if (fs.existsSync(f)) {
-      fs.copyFileSync(f, path.join(this.historyDir, `${id}-${Date.now()}.ecv`));
-    }
+    if (!fs.existsSync(f)) return;
+    let ts = Date.now();
+    while (fs.existsSync(path.join(this.historyDir, `${id}-${ts}.ecv`))) ts += 1;
+    fs.copyFileSync(f, path.join(this.historyDir, `${id}-${ts}.ecv`));
+    const mine = fs.readdirSync(this.historyDir)
+      .map((n) => ({ n, m: new RegExp(`^${id}-(\\d{10,16})\\.ecv$`).exec(n) }))
+      .filter((x) => x.m)
+      .sort((a, b) => Number(b.m[1]) - Number(a.m[1]));
+    for (const old of mine.slice(this.historyKeep)) fs.unlinkSync(path.join(this.historyDir, old.n));
+  }
+
+  _trashEntry(id) {
+    let ts = Date.now();
+    while (fs.existsSync(path.join(this.historyDir, `${id}-deleted-${ts}.ecv`))) ts += 1;
+    fs.renameSync(this._file(id), path.join(this.historyDir, `${id}-deleted-${ts}.ecv`));
+  }
+
+  // ----- deletion markers -----
+  _tombPath(id) {
+    if (typeof id !== 'string' || !ID_RE.test(id)) throw new VaultError('Bad id', 'VALIDATION');
+    return path.join(this.tombDir, `${id}.ecd`);
+  }
+
+  _tombIds() {
+    return fs.readdirSync(this.tombDir).filter((n) => TOMB_FILE_RE.test(n)).map((n) => n.slice(0, -4));
+  }
+
+  _readTomb(id) {
+    const f = this._tombPath(id);
+    if (!fs.existsSync(f)) return null;
+    const plain = this._need().decrypt(MAGIC_TOMB, readLimited(f, MAX_ENTRY_FILE));
+    return validateTomb(JSON.parse(plain.toString('utf8')));
+  }
+
+  _writeTomb(t) {
+    atomicWrite(this._tombPath(t.id), this._need().encrypt(MAGIC_TOMB, Buffer.from(JSON.stringify(t), 'utf8')));
+  }
+
+  _removeTomb(id) {
+    try { fs.unlinkSync(this._tombPath(id)); } catch { /* none */ }
+  }
+
+  _tombFor(p) {
+    return { v: 1, id: p.id, deletedAt: new Date().toISOString(), entryUpdatedAt: p.updatedAt, sha256: p.sha256, name: p.name, project: p.project };
   }
 
   _ids() {
@@ -552,10 +622,135 @@ class Vault {
 
   remove(id) {
     this._need();
-    const f = this._file(id);
+    const p = this._read(id);
+    if (!p) throw new VaultError('Not found', 'NOT_FOUND', 404);
+    // Written first: if we crash in between, the entry is still there and the marker is harmless.
+    this._writeTomb(this._tombFor(p));
+    // The file is kept (still encrypted) under "Deleted" so a mistake is recoverable.
+    this._trashEntry(id);
+  }
+
+  // ---------- version browser ----------
+
+  _historyFile(vid) {
+    if (typeof vid !== 'string' || !/^[A-Za-z0-9-]{10,90}$/.test(vid)) throw new VaultError('Bad version id', 'VALIDATION');
+    return path.join(this.historyDir, `${vid}.ecv`);
+  }
+
+  _readHistory(vid) {
+    const f = this._historyFile(vid);
+    if (!fs.existsSync(f)) throw new VaultError('Version not found', 'NOT_FOUND', 404);
+    return this._decryptFile(f);
+  }
+
+  // Earlier versions of one entry, plus files that a restore replaced in its project folder.
+  versions(id) {
+    this._need();
+    const cur = this._read(id);
+    if (!cur) throw new VaultError('Not found', 'NOT_FOUND', 404);
+    const curBuf = Buffer.from(cur.contentB64, 'base64');
+    const mine = new RegExp(`^${id}-(\\d{10,16})$`);
+    const items = [];
+    for (const file of fs.readdirSync(this.historyDir)) {
+      if (!file.endsWith('.ecv')) continue;
+      const vid = file.slice(0, -4);
+      let kind = null;
+      let ts = 0;
+      const m1 = mine.exec(vid);
+      const m2 = RESTORE_BACKUP_RE.exec(vid);
+      if (m1) { kind = 'earlier'; ts = Number(m1[1]); } else if (m2) { kind = 'replaced-file'; ts = Number(m2[1]); } else continue;
+      let p;
+      try { p = this._decryptFile(path.join(this.historyDir, file)); } catch { continue; }
+      if (kind === 'replaced-file' && !(p.filename === cur.filename && (p.dirName || '') === (cur.dirName || '') && (p.relPath || '') === (cur.relPath || '') && p.project === cur.project)) continue;
+      const buf = Buffer.from(p.contentB64, 'base64');
+      items.push({
+        vid, kind, at: new Date(ts).toISOString(), updatedAt: p.updatedAt, size: buf.length, vars: varNames(buf),
+        sameAsCurrent: p.sha256 === cur.sha256, name: p.name, diff: diffNames(curBuf, buf), // what restoring it would change
+      });
+    }
+    items.sort((a, b) => (a.at < b.at ? 1 : -1));
+    return items;
+  }
+
+  _versionPayload(id, vid) {
+    const ok = new RegExp(`^${id}-\\d{10,16}$`).test(vid) || RESTORE_BACKUP_RE.test(vid);
+    if (!ok) throw new VaultError('Version not found', 'NOT_FOUND', 404);
+    return this._readHistory(vid);
+  }
+
+  versionContent(id, vid) {
+    this._need();
+    if (!this._read(id)) throw new VaultError('Not found', 'NOT_FOUND', 404);
+    const p = this._versionPayload(id, vid);
+    return { filename: p.filename, content: Buffer.from(p.contentB64, 'base64') };
+  }
+
+  // Makes an old version the current one. The version being replaced is archived first,
+  // so this can be undone.
+  restoreVersion(id, vid) {
+    this._need();
+    const cur = this._read(id);
+    if (!cur) throw new VaultError('Not found', 'NOT_FOUND', 404);
+    const old = this._versionPayload(id, vid);
+    const now = new Date().toISOString();
+    const next = RESTORE_BACKUP_RE.test(vid)
+      ? { ...cur, contentB64: old.contentB64, sha256: old.sha256, updatedAt: now }
+      : { ...old, id, createdAt: cur.createdAt, updatedAt: now };
+    const valid = validatePayload(next);
+    this._archive(id);
+    this._writePayload(valid);
+    return meta(valid);
+  }
+
+  deleteVersion(id, vid) {
+    this._need();
+    if (!this._read(id)) throw new VaultError('Not found', 'NOT_FOUND', 404);
+    this._versionPayload(id, vid);
+    fs.unlinkSync(this._historyFile(vid));
+  }
+
+  // ---------- deleted entries ----------
+
+  trash() {
+    this._need();
+    const items = [];
+    for (const file of fs.readdirSync(this.historyDir)) {
+      const m = DELETED_RE.exec(file.endsWith('.ecv') ? file.slice(0, -4) : '');
+      if (!m) continue;
+      try {
+        const p = this._decryptFile(path.join(this.historyDir, file));
+        const mt = meta(p);
+        items.push({ tid: file.slice(0, -4), id: p.id, name: p.name, project: p.project, filename: p.filename, dirName: p.dirName || '', relPath: p.relPath || '', size: mt.size, vars: mt.vars, deletedAt: new Date(Number(m[2])).toISOString(), idTaken: !!this._read(p.id) });
+      } catch { /* unreadable: leave it */ }
+    }
+    items.sort((a, b) => (a.deletedAt < b.deletedAt ? 1 : -1));
+    return items;
+  }
+
+  _trashFile(tid) {
+    if (typeof tid !== 'string' || !DELETED_RE.test(tid)) throw new VaultError('Bad id', 'VALIDATION');
+    const f = path.join(this.historyDir, `${tid}.ecv`);
     if (!fs.existsSync(f)) throw new VaultError('Not found', 'NOT_FOUND', 404);
-    // Kept (still encrypted) in history/ so a mistake is recoverable.
-    fs.renameSync(f, path.join(this.historyDir, `${id}-deleted-${Date.now()}.ecv`));
+    return f;
+  }
+
+  restoreTrash(tid) {
+    this._need();
+    const f = this._trashFile(tid);
+    const p = this._decryptFile(f);
+    if (this._read(p.id)) throw new VaultError('An entry with this id already exists', 'EXISTS', 409);
+    // A fresh timestamp makes it newer than the deletion, so other laptops treat it as a change,
+    // not as something to delete again.
+    const back = { ...p, updatedAt: new Date().toISOString() };
+    this._writePayload(back);
+    this._removeTomb(p.id);
+    fs.unlinkSync(f);
+    return meta(back);
+  }
+
+  purgeTrash(tid) {
+    this._need();
+    fs.unlinkSync(this._trashFile(tid)); // permanent; the deletion marker stays so sync keeps working
   }
 
   // ---------- transfer: export file ----------
@@ -563,7 +758,8 @@ class Vault {
   buildBundle() {
     const c = this._need();
     const entries = this._ids().map((id) => this._read(id));
-    const json = JSON.stringify({ v: 1, createdAt: new Date().toISOString(), entries });
+    const tombstones = this._tombIds().map((id) => this._readTomb(id)).filter(Boolean);
+    const json = JSON.stringify({ v: 1, createdAt: new Date().toISOString(), entries, tombstones });
     return c.encrypt(MAGIC_BUNDLE, Buffer.from(json, 'utf8'));
   }
 
@@ -576,14 +772,16 @@ class Vault {
     } catch {
       throw new VaultError('Export file is damaged', 'FORMAT');
     }
-    if (!doc || doc.v !== 1 || !Array.isArray(doc.entries) || doc.entries.length > MAX_ENTRIES) {
+    const tombs = doc && doc.tombstones === undefined ? [] : doc && doc.tombstones;
+    if (!doc || doc.v !== 1 || !Array.isArray(doc.entries) || doc.entries.length > MAX_ENTRIES || !Array.isArray(tombs) || tombs.length > MAX_ENTRIES) {
       throw new VaultError('Export file has an unknown format', 'FORMAT');
     }
-    return this._validateAll(doc.entries);
+    return this._validateAll(doc.entries, tombs);
   }
 
-  _validateAll(rawList) {
+  _validateAll(rawList, rawTombs = []) {
     const payloads = [];
+    const tombstones = [];
     const errors = [];
     const seen = new Set();
     for (const raw of rawList) {
@@ -596,17 +794,55 @@ class Vault {
         errors.push({ id: raw && typeof raw.id === 'string' ? raw.id.slice(0, 32) : '?', reason: err.message });
       }
     }
-    return { payloads, errors };
+    const seenT = new Set();
+    for (const raw of rawTombs) {
+      try {
+        const t = validateTomb(raw);
+        if (seenT.has(t.id)) throw new VaultError('Duplicate id', 'FORMAT');
+        seenT.add(t.id);
+        tombstones.push(t);
+      } catch (err) {
+        errors.push({ id: raw && typeof raw.id === 'string' ? raw.id.slice(0, 32) : '?', reason: `Deletion marker: ${err.message}` });
+      }
+    }
+    return { payloads, tombstones, errors };
   }
 
-  // Merge incoming payloads. Never overwrites a differing local entry unless
-  // its id is in `take`; the replaced version is archived first.
-  importPayloads({ payloads, errors = [] }, take = new Set()) {
+  // Merge incoming entries and deletion markers. Never overwrites or deletes a differing
+  // local entry unless its id is in `take`; whatever is replaced or deleted is archived.
+  importPayloads({ payloads, tombstones = [], errors = [] }, take = new Set()) {
     this._need();
-    const report = { added: [], replaced: [], unchanged: [], conflicts: [], errors: [...errors] };
+    const report = { added: [], replaced: [], unchanged: [], conflicts: [], errors: [...errors], deleted: [], ignoredDeleted: [] };
+    for (const t of tombstones) {
+      const local = this._read(t.id);
+      const label = { id: t.id, name: t.name || (local && local.name) || t.id, project: t.project || (local && local.project) || '' };
+      if (!local) {
+        if (!this._readTomb(t.id)) this._writeTomb(t);
+        continue;
+      }
+      if (covers(t, local) || take.has(t.id)) {
+        this._trashEntry(t.id);
+        this._writeTomb(t);
+        report.deleted.push(label);
+      } else {
+        report.conflicts.push({ ...label, kind: 'deleted-elsewhere', localUpdated: local.updatedAt, deletedAt: t.deletedAt });
+      }
+    }
     for (const p of payloads) {
       const label = { id: p.id, name: p.name, project: p.project };
       const local = this._read(p.id);
+      const tomb = local ? null : this._readTomb(p.id);
+      if (!local && tomb) {
+        if (covers(tomb, p)) report.ignoredDeleted.push(label);
+        else if (take.has(p.id)) {
+          this._removeTomb(p.id);
+          this._writePayload(p);
+          report.added.push(label);
+        } else {
+          report.conflicts.push({ ...label, kind: 'edited-after-delete', incomingUpdated: p.updatedAt, deletedAt: tomb.deletedAt });
+        }
+        continue;
+      }
       if (!local) {
         if (this._ids().length >= MAX_ENTRIES) {
           report.errors.push({ ...label, reason: 'Too many entries' });
@@ -623,6 +859,7 @@ class Vault {
       } else {
         report.conflicts.push({
           ...label,
+          kind: 'differs',
           localUpdated: local.updatedAt,
           incomingUpdated: p.updatedAt,
           incomingIsNewer: p.updatedAt > local.updatedAt,
@@ -636,15 +873,32 @@ class Vault {
   // ---------- transfer: folder ----------
 
   pushToFolder(dirInput, overwrite = new Set()) {
-    this._need();
+    const c = this._need();
     const dir = requireDir(dirInput, 'Transfer folder');
-    const report = { sent: [], replaced: [], unchanged: [], conflicts: [], errors: [] };
+    const report = { sent: [], replaced: [], unchanged: [], conflicts: [], errors: [], deletionsSent: [], removedFromFolder: [], pendingDelete: [] };
+    const folderTomb = (id) => {
+      const f = path.join(dir, `${id}.ecd`);
+      if (!fs.existsSync(f)) return null;
+      return validateTomb(JSON.parse(c.decrypt(MAGIC_TOMB, readLimited(f, MAX_ENTRY_FILE)).toString('utf8')));
+    };
     for (const id of this._ids()) {
       const local = this._read(id);
       const label = { id, name: local.name, project: local.project };
       const target = path.join(dir, `${id}.ecv`);
       const bytes = fs.readFileSync(this._file(id));
       try {
+        const ft = folderTomb(id);
+        if (ft) {
+          if (covers(ft, local)) {
+            report.pendingDelete.push(label); // deleted on the other laptop: receive first
+            continue;
+          }
+          if (!overwrite.has(id)) {
+            report.conflicts.push({ ...label, kind: 'edited-after-delete', localUpdated: local.updatedAt, deletedAt: ft.deletedAt });
+            continue;
+          }
+          fs.unlinkSync(path.join(dir, `${id}.ecd`)); // cancels the deletion in the folder
+        }
         if (!fs.existsSync(target)) {
           atomicWrite(target, bytes);
           report.sent.push(label);
@@ -658,11 +912,37 @@ class Vault {
         } else {
           report.conflicts.push({
             ...label,
+            kind: 'differs',
             localUpdated: local.updatedAt,
             remoteUpdated: remote.updatedAt,
             localIsNewer: local.updatedAt > remote.updatedAt,
             diff: diffNames(Buffer.from(remote.contentB64, 'base64'), Buffer.from(local.contentB64, 'base64')),
           });
+        }
+      } catch (err) {
+        report.errors.push({ ...label, reason: err instanceof CryptoError ? err.message : 'Folder copy could not be read' });
+      }
+    }
+    for (const id of this._tombIds()) {
+      let t;
+      try { t = this._readTomb(id); } catch { continue; }
+      if (!t) continue;
+      const label = { id, name: t.name || id, project: t.project };
+      try {
+        const ecv = path.join(dir, `${id}.ecv`);
+        if (fs.existsSync(ecv)) {
+          const f = this._decryptFile(ecv);
+          if (!covers(t, f) && !overwrite.has(id)) {
+            report.conflicts.push({ ...label, kind: 'folder-edited-after-delete', deletedAt: t.deletedAt, remoteUpdated: f.updatedAt });
+            continue;
+          }
+          fs.unlinkSync(ecv); // do not leave deleted secrets lying in the synced folder
+          report.removedFromFolder.push(label);
+        }
+        const ecd = path.join(dir, `${id}.ecd`);
+        if (!fs.existsSync(ecd)) {
+          atomicWrite(ecd, fs.readFileSync(this._tombPath(id)));
+          report.deletionsSent.push(label);
         }
       } catch (err) {
         report.errors.push({ ...label, reason: err instanceof CryptoError ? err.message : 'Folder copy could not be read' });
@@ -674,31 +954,35 @@ class Vault {
   readFolder(dirInput) {
     const c = this._need();
     const dir = requireDir(dirInput, 'Transfer folder');
-    const names = fs.readdirSync(dir).filter((n) => ENTRY_FILE_RE.test(n));
-    if (names.length > MAX_ENTRIES) throw new VaultError('Too many files in folder', 'LIMIT');
+    const all = fs.readdirSync(dir);
+    const names = all.filter((n) => ENTRY_FILE_RE.test(n));
+    const tnames = all.filter((n) => TOMB_FILE_RE.test(n));
+    if (names.length + tnames.length > MAX_ENTRIES * 2) throw new VaultError('Too many files in folder', 'LIMIT');
     const raws = [];
+    const rawTombs = [];
     const errors = [];
     let wrongPass = 0;
-    for (const n of names) {
+    const load = (n, magic, sink) => {
       try {
-        const plain = c.decrypt(MAGIC_ENTRY, readLimited(path.join(dir, n), MAX_ENTRY_FILE));
-        raws.push(JSON.parse(plain.toString('utf8')));
+        const plain = c.decrypt(magic, readLimited(path.join(dir, n), MAX_ENTRY_FILE));
+        sink.push(JSON.parse(plain.toString('utf8')));
       } catch (err) {
         if (err instanceof CryptoError && err.code === 'DECRYPT') wrongPass += 1;
         errors.push({ id: n.slice(0, -4), reason: 'Could not be decrypted (different passphrase, or damaged)' });
       }
-    }
-    if (names.length > 0 && wrongPass === names.length) {
+    };
+    for (const n of names) load(n, MAGIC_ENTRY, raws);
+    for (const n of tnames) load(n, MAGIC_TOMB, rawTombs);
+    if (names.length + tnames.length > 0 && wrongPass === names.length + tnames.length) {
       throw new VaultError(
         'None of the files in that folder could be decrypted. Is this vault using the same passphrase as the other laptop?',
         'WRONG_PASSPHRASE',
         422,
       );
     }
-    const v = this._validateAll(raws);
-    return { payloads: v.payloads, errors: [...errors, ...v.errors] };
+    const v = this._validateAll(raws, rawTombs);
+    return { payloads: v.payloads, tombstones: v.tombstones, errors: [...errors, ...v.errors] };
   }
-
 
   // ---------- scan a projects folder, and restore into it ----------
 

@@ -29,7 +29,15 @@ On laptop B open an entry and use **Restore here** with the project folder. You 
 - **Restore onto this laptop:** on laptop B, save the folder where your projects are cloned and press **Preview restore**. Files are placed at the same relative path. The preview shows what would be created, what is identical, what differs (variable names only) and which project folders are missing. It never creates project folders and never guesses: for a missing project you can point it at that project's folder on this laptop. Every folder on the way must be a real folder (symlinks and junctions are refused). **Create the missing files** writes only files that do not exist yet. A file that exists and differs is replaced only if you click **Overwrite this file**, and the old one is kept encrypted in `history/`.
 - Entries saved before this change (single folder name) still restore. They are not matched to a rescan of the same file, so a rescan lists them as new; delete the older entry if you do not want both.
 
-Nothing is overwritten silently in either direction. If the same entry differs on both sides you get a "differs" row with the variable names that changed and a button to take the other version. The replaced version is kept (encrypted) in `history/`. Deleting an entry also moves it into `history/`; delete that folder by hand if you want it gone for good.
+Nothing is overwritten silently in either direction. If the same entry differs on both sides you get a "differs" row with the variable names that changed and a button to take the other version.
+
+### History and deleted entries
+
+- **History** (on each entry): every edit, every restored old version and every file a **Restore here** replaced in a project folder is kept, encrypted, and listed with the variable names that would change. You can restore one (the version it replaces is kept too, so it can be undone), download it, or delete it for good. The newest 30 versions per entry are kept.
+- **Deleted entries** (bottom of the list): deleting an entry moves it here, still encrypted. **Bring it back** or **Delete for good**.
+- **Delete sync:** deleting an entry also writes a small encrypted deletion marker, which travels in the synced folder and in export files. When the other laptop receives it, the entry moves into its **Deleted entries** too, and the encrypted copy is removed from the synced folder so deleted secrets do not linger in the cloud. Old export files cannot bring a deleted entry back.
+- **Never silent:** if the other side changed the entry after it was deleted (or you did), you get a row explaining it, with a button to delete anyway, keep the changed version, or bring it back. Bringing a deleted entry back gives it a fresh timestamp, so the other laptop treats it as a change and asks.
+- Permanently deleting from **Deleted entries** or **History** cannot be undone. The deletion marker stays so sync keeps working.
 
 ## How it is protected
 
@@ -45,7 +53,7 @@ Nothing is overwritten silently in either direction. If the same entry differs o
 - The lockout counter is in memory; restarting the app resets it. The real defence against someone holding your encrypted files is the passphrase strength plus scrypt cost, so choose a long passphrase.
 - File sizes and the number of entries are not hidden from whoever sees the sync folder.
 - Revealed or downloaded values pass through the browser (and your Downloads folder for exports/downloads). Delete downloads afterwards.
-- Deleting an entry here does not propagate to the other laptop (no tombstones yet).
+- Deletion markers and history files keep a deleted entry's name and project (encrypted) until you delete them for good. Timestamps on the two laptops are compared, so a badly wrong clock on one laptop can make a change look older or newer than it is; conflicts are always shown, never applied silently.
 - Another local user or process that can read the terminal output could see the run token. Only a single trusted user is assumed.
 - Scan reads files only from the folder you choose, and the server re-reads them itself on import (the browser never supplies file contents). Project-guessing from a git remote only reads `.git/config`.
 - Single-user, single-machine tool: no HTTPS (loopback only).
@@ -56,6 +64,6 @@ Nothing is overwritten silently in either direction. If the same entry differs o
 
 ## Later milestones (not built)
 
-Milestone 1 (vault, transfer) and 2 (scan, restore into projects) are done.
+Milestones 1 (vault, transfer), 2 (scan, restore into projects) and 3 (history, delete sync) are done.
 
-A version browser; delete propagation; smarter merge when both laptops edited; optional direct Google Drive API.
+ smarter merge when both laptops edited; optional direct Google Drive API.

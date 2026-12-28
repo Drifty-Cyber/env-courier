@@ -11,6 +11,7 @@ const crypto = require('node:crypto');
 const MAGIC_ENTRY = Buffer.from('ECE1');
 const MAGIC_BUNDLE = Buffer.from('ECX1');
 const MAGIC_CHECK = Buffer.from('ECC1');
+const MAGIC_TOMB = Buffer.from('ECD1');
 
 const SALT_LEN = 16;
 const IV_LEN = 12;
@@ -134,6 +135,7 @@ module.exports = {
   MAGIC_ENTRY,
   MAGIC_BUNDLE,
   MAGIC_CHECK,
+  MAGIC_TOMB,
   DEFAULT_LOG2N,
   sha256Hex,
   randomId,
