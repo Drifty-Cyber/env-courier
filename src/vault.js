@@ -64,6 +64,32 @@ function cleanFilename(value) {
   return v;
 }
 
+function cleanSegment(value, field) {
+  if (typeof value !== 'string') throw new VaultError(`${field} is invalid`, 'VALIDATION');
+  const v = value.trim();
+  if (!/^[A-Za-z0-9._ -]{1,100}$/.test(v) || v === '.' || v === '..' || /[. ]$/.test(v) || RESERVED_RE.test(v)) {
+    throw new VaultError(`${field} is not a safe folder name`, 'VALIDATION');
+  }
+  return v;
+}
+
+function cleanRelPath(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string' || value.length > 400) throw new VaultError('Sub-folder is invalid', 'VALIDATION');
+  const parts = value.split('/');
+  if (parts.length > 8) throw new VaultError('Sub-folder is too deep', 'VALIDATION');
+  return parts.map((x) => cleanSegment(x, 'Sub-folder')).join('/');
+}
+
+// Optional "where this file lives" hint: project folder name plus a sub-folder.
+function cleanLoc(dirName, relPath) {
+  if (dirName === undefined || dirName === null || dirName === '') {
+    if (relPath) throw new VaultError('Sub-folder needs a project folder name', 'VALIDATION');
+    return {};
+  }
+  return { dirName: cleanSegment(dirName, 'Project folder'), relPath: cleanRelPath(relPath) };
+}
+
 function cleanContent(buf) {
   if (!Buffer.isBuffer(buf)) throw new VaultError('Content is required', 'VALIDATION');
   if (buf.length > MAX_CONTENT) throw new VaultError('File is larger than 1 MiB', 'VALIDATION', 413);
@@ -95,6 +121,7 @@ function validatePayload(p) {
     name: cleanLabel(p.name, 'Name'),
     project: cleanLabel(p.project, 'Project'),
     filename: cleanFilename(p.filename),
+    ...cleanLoc(p.dirName, p.relPath),
     contentB64: content.toString('base64'),
     sha256: sha256Hex(content),
     createdAt: new Date(p.createdAt).toISOString(),
@@ -176,7 +203,10 @@ function readLimited(file, max) {
 }
 
 function sameEntry(a, b) {
-  return a.sha256 === b.sha256 && a.name === b.name && a.project === b.project && a.filename === b.filename;
+  return (
+    a.sha256 === b.sha256 && a.name === b.name && a.project === b.project && a.filename === b.filename &&
+    (a.dirName || '') === (b.dirName || '') && (a.relPath || '') === (b.relPath || '')
+  );
 }
 
 function meta(p) {
@@ -186,6 +216,8 @@ function meta(p) {
     name: p.name,
     project: p.project,
     filename: p.filename,
+    dirName: p.dirName || '',
+    relPath: p.relPath || '',
     size: content.length,
     sha256: p.sha256,
     createdAt: p.createdAt,
@@ -195,6 +227,75 @@ function meta(p) {
 }
 
 // ---------- the vault ----------
+
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', 'vendor', '.next', '.nuxt', 'dist', 'build', 'out', '.venv', 'venv', '__pycache__',
+  '.cache', '.turbo', 'coverage', '.idea', '.vscode', 'storage', 'target', '.gradle',
+]);
+const ENV_NAME_RE = /^\.env(\.[A-Za-z0-9._-]+)?$/;
+const TEMPLATE_RE = /\.(example|sample|template|dist|tpl)$/i;
+const PROJECT_MARKERS = ['.git', 'package.json', 'composer.json', 'pyproject.toml', 'artisan', 'requirements.txt', 'go.mod', 'Cargo.toml'];
+const SCAN_MAX_DEPTH = 5;
+const SCAN_MAX_DIRS = 20000;
+const SCAN_MAX_FILES = 500;
+
+function gitRepoName(projectDir) {
+  try {
+    const cfg = path.join(projectDir, '.git', 'config');
+    const st = fs.lstatSync(cfg);
+    if (!st.isFile() || st.size > 64 * 1024) return null;
+    const m = /\[remote "origin"\][^[]*?\burl\s*=\s*(\S+)/s.exec(fs.readFileSync(cfg, 'utf8'));
+    if (!m) return null;
+    const last = m[1].replace(/\/+$/, '').split(/[/:\\]/).pop().replace(/\.git$/i, '');
+    return /^[\w. -]{1,100}$/.test(last) ? last : null;
+  } catch {
+    return null;
+  }
+}
+
+// Walks `root` (never following symlinks) for .env* files. Returns file
+// contents to the caller; they must not be sent to the client.
+function scanTree(root) {
+  const results = [];
+  let visited = 0;
+  const hasMarker = (dir) => PROJECT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
+  const walk = (dir, depth, projectDir) => {
+    if (visited++ > SCAN_MAX_DIRS || results.length >= SCAN_MAX_FILES) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    if (!projectDir && dir !== root && hasMarker(dir)) projectDir = dir; // topmost project folder (monorepo friendly)
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (depth < SCAN_MAX_DEPTH && !SKIP_DIRS.has(e.name)) walk(full, depth + 1, projectDir);
+      } else if (e.isFile() && ENV_NAME_RE.test(e.name) && !TEMPLATE_RE.test(e.name)) {
+        if (results.length >= SCAN_MAX_FILES) { results.truncated = true; return; }
+        // project folder: nearest marker folder, else the first folder under root
+        const rel = path.relative(root, full);
+        const parts = rel.split(path.sep);
+        if (parts.length < 2) continue; // a stray .env directly in the root belongs to no project
+        const pdir = projectDir || path.join(root, parts[0]);
+        const prel = path.relative(pdir, dir);
+        try {
+          const st = fs.statSync(full);
+          if (st.size > MAX_CONTENT) continue;
+          const content = fs.readFileSync(full);
+          if (content.includes(0)) continue;
+          const dirName = path.basename(pdir);
+          const relPath = prel ? prel.split(path.sep).join('/') : '';
+          cleanLoc(dirName, relPath); // skip folders with unusual names
+          results.push({
+            rel: parts.join('/'), dirName, relPath, filename: e.name, content,
+            project: cleanLabel(gitRepoName(pdir) || dirName, 'Project'),
+          });
+        } catch { /* skip unreadable or oddly named */ }
+      }
+    }
+  };
+  walk(root, 0, null);
+  return results;
+}
 
 class Vault {
   constructor(home, { log2N = DEFAULT_LOG2N } = {}) {
@@ -317,7 +418,7 @@ class Vault {
     return { filename: p.filename, content: Buffer.from(p.contentB64, 'base64') };
   }
 
-  add({ name, project, filename, content }) {
+  add({ name, project, filename, content, dirName, relPath }) {
     this._need();
     if (this._ids().length >= MAX_ENTRIES) throw new VaultError('Too many entries', 'LIMIT');
     const buf = cleanContent(content);
@@ -328,6 +429,7 @@ class Vault {
       name: cleanLabel(name, 'Name'),
       project: cleanLabel(project, 'Project'),
       filename: cleanFilename(filename),
+      ...cleanLoc(dirName, relPath),
       contentB64: buf.toString('base64'),
       sha256: sha256Hex(buf),
       createdAt: now,
@@ -337,7 +439,7 @@ class Vault {
     return meta(p);
   }
 
-  update(id, { name, project, filename, content }) {
+  update(id, { name, project, filename, content, dirName, relPath }) {
     this._need();
     const old = this._read(id);
     if (!old) throw new VaultError('Not found', 'NOT_FOUND', 404);
@@ -351,6 +453,11 @@ class Vault {
       sha256: sha256Hex(buf),
       updatedAt: new Date().toISOString(),
     };
+    if (dirName !== undefined || relPath !== undefined) {
+      delete p.dirName;
+      delete p.relPath;
+      Object.assign(p, cleanLoc(dirName === undefined ? old.dirName : dirName, relPath === undefined ? old.relPath : relPath));
+    }
     this._archive(id);
     this._writePayload(p);
     return meta(p);
@@ -503,6 +610,104 @@ class Vault {
     }
     const v = this._validateAll(raws);
     return { payloads: v.payloads, errors: [...errors, ...v.errors] };
+  }
+
+
+  // ---------- scan a projects folder, and restore into it ----------
+
+  // Looks for .env* files under `rootInput`. Returns names only, never values.
+  scan(rootInput) {
+    this._need();
+    const root = requireDir(rootInput, 'Projects folder');
+    const found = scanTree(root);
+    const existing = this._ids().map((id) => this._read(id)).filter(Boolean);
+    const items = found.map((f) => {
+      const match = existing.find((e) => e.dirName === f.dirName && (e.relPath || '') === f.relPath && e.filename === f.filename && e.project === f.project);
+      let status = 'new';
+      if (match) status = match.sha256 === sha256Hex(f.content) ? 'same' : 'differs';
+      return {
+        rel: f.rel, project: f.project, dirName: f.dirName, relPath: f.relPath, filename: f.filename,
+        size: f.content.length, vars: varNames(f.content), status,
+      };
+    });
+    return { root, items: items.map(({ ...x }) => x), truncated: found.truncated === true };
+  }
+
+  // Imports the chosen files (by path relative to root). The server re-reads
+  // them itself; the client never supplies file contents.
+  importScanned(rootInput, rels) {
+    this._need();
+    if (!Array.isArray(rels) || rels.length > 500 || !rels.every((r) => typeof r === 'string')) {
+      throw new VaultError('Invalid file list', 'VALIDATION');
+    }
+    const root = requireDir(rootInput, 'Projects folder');
+    const wanted = new Set(rels);
+    const found = scanTree(root).filter((f) => wanted.has(f.rel));
+    const report = { added: [], updated: [], unchanged: [], skipped: rels.length - found.length };
+    const existing = this._ids().map((id) => this._read(id)).filter(Boolean);
+    for (const f of found) {
+      const label = { name: f.filename, project: f.project, rel: f.rel };
+      const match = existing.find((e) => e.dirName === f.dirName && (e.relPath || '') === f.relPath && e.filename === f.filename && e.project === f.project);
+      if (!match) {
+        this.add({ name: f.filename, project: f.project, filename: f.filename, content: f.content, dirName: f.dirName, relPath: f.relPath });
+        report.added.push(label);
+      } else if (match.sha256 === sha256Hex(f.content)) {
+        report.unchanged.push(label);
+      } else {
+        this.update(match.id, { content: f.content });
+        report.updated.push(label);
+      }
+    }
+    return report;
+  }
+
+  // Preview (apply=false) or perform (apply=true) putting every located entry
+  // back under `rootInput/<dirName>/<relPath>/<filename>`.
+  restoreAll(rootInput, { apply = false, overwrite = new Set() } = {}) {
+    this._need();
+    const root = requireDir(rootInput, 'Projects folder');
+    const out = { root, apply, items: [] };
+    for (const id of this._ids()) {
+      const p = this._read(id);
+      if (!p || !p.dirName) continue;
+      const label = { id, name: p.name, project: p.project, filename: p.filename, where: [p.dirName, p.relPath].filter(Boolean).join('/') };
+      const dir = path.join(root, p.dirName, ...(p.relPath ? p.relPath.split('/') : []));
+      const rel = path.relative(root, dir);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        out.items.push({ ...label, status: 'error', reason: 'Outside the projects folder' });
+        continue;
+      }
+      let dst = null;
+      try { dst = fs.lstatSync(dir); } catch { /* missing */ }
+      if (!dst || !dst.isDirectory() || dst.isSymbolicLink()) {
+        out.items.push({ ...label, status: 'missing-folder' });
+        continue;
+      }
+      const target = path.join(dir, p.filename);
+      const incoming = Buffer.from(p.contentB64, 'base64');
+      let st = null;
+      try { st = fs.lstatSync(target); } catch { /* none */ }
+      try {
+        if (!st) {
+          if (apply) this.restore(id, dir, false);
+          out.items.push({ ...label, status: apply ? 'written' : 'will-write' });
+        } else if (!st.isFile()) {
+          out.items.push({ ...label, status: 'error', reason: 'Target is not a regular file' });
+        } else {
+          const existing = readLimited(target, MAX_CONTENT * 4);
+          if (existing.equals(incoming)) out.items.push({ ...label, status: 'identical' });
+          else if (apply && overwrite.has(id)) {
+            this.restore(id, dir, true);
+            out.items.push({ ...label, status: 'replaced' });
+          } else {
+            out.items.push({ ...label, status: 'differs', diff: diffNames(existing, incoming) });
+          }
+        }
+      } catch (err) {
+        out.items.push({ ...label, status: 'error', reason: err.message });
+      }
+    }
+    return out;
   }
 
   // ---------- restore to a project folder ----------

@@ -50,7 +50,7 @@
   }
 
   const state = {
-    token: TOKEN, initialized: null, unlocked: false, folder: '',
+    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
     items: [], errors: [], search: '', selected: null, view: 'detail', // detail | form | transfer
     editing: null, revealed: null, transferResult: null, lastBundle: null,
   };
@@ -85,6 +85,7 @@
     state.initialized = st.initialized;
     state.unlocked = st.unlocked;
     state.folder = st.folder;
+    state.projectsRoot = st.projectsRoot || '';
     if (st.unlocked) {
       const l = await api('GET', '/api/entries');
       state.items = l.items;
@@ -159,7 +160,7 @@
       for (const it of shown) {
         if (it.project !== proj) { proj = it.project; listBox.append(h('div', { class: 'group-title' }, proj)); }
         listBox.append(h('button', {
-          class: `item${state.selected === it.id && state.view !== 'transfer' ? ' active' : ''}`, type: 'button',
+          class: `item${state.selected === it.id && state.view === 'detail' ? ' active' : ''}`, type: 'button',
           onclick: () => { state.selected = it.id; state.view = 'detail'; state.revealed = null; render(); },
         }, h('div', { class: 'n' }, it.name), h('div', { class: 's' }, `${it.filename} · ${it.vars.length} vars`)));
       }
@@ -360,6 +361,77 @@
       resultBox);
   }
 
+
+  // ---------- projects: scan this laptop, restore onto this laptop ----------
+  function viewProjects() {
+    const root = h('input', { type: 'text', value: state.projectsRoot, placeholder: 'C:\\Users\\you\\Desktop', 'aria-label': 'Projects folder' });
+    const saveRoot = async () => {
+      try { const r = await api('PUT', '/api/projects-root', { path: root.value.trim() }); state.projectsRoot = r.projectsRoot; state.scan = null; state.plan = null; toast('Folder saved'); render(); } catch (e) { toast(e.message); }
+    };
+    const fail = (e) => { state.projResult = { error: e.message }; render(); };
+
+    const doScan = async () => {
+      try {
+        state.scan = await api('POST', '/api/scan', { root: state.projectsRoot });
+        state.picks = new Set(state.scan.items.filter((i) => i.status === 'new').map((i) => i.rel));
+        state.projResult = null; render();
+      } catch (e) { fail(e); }
+    };
+    const doImportScan = async () => {
+      try {
+        const r = await api('POST', '/api/scan/import', { root: state.projectsRoot, files: [...state.picks] });
+        await refresh();
+        state.projResult = { ok: `Imported: ${r.added.length} new, ${r.updated.length} updated, ${r.unchanged.length} unchanged.` };
+        await doScan();
+      } catch (e) { fail(e); }
+    };
+    const scanTable = state.scan && (state.scan.items.length === 0
+      ? h('p', { class: 'muted' }, 'No .env files found there. Template files (.env.example) and folders like node_modules are skipped.')
+      : h('div', {},
+        state.scan.truncated && h('div', { class: 'notice warn' }, 'Showing the first 500 files only.'),
+        state.scan.items.map((i) => h('label', { class: 'result' },
+          h('input', { type: 'checkbox', checked: state.picks.has(i.rel) ? true : undefined, disabled: i.status === 'same' ? true : undefined, onchange: (ev) => { if (ev.target.checked) state.picks.add(i.rel); else state.picks.delete(i.rel); } }),
+          ' ', h('span', { class: `tag ${i.status === 'new' ? 'ok' : i.status === 'same' ? 'mute' : 'warn'}` }, i.status === 'differs' ? 'changed' : i.status),
+          h('b', {}, i.project), h('span', { class: 'muted' }, ` · ${i.rel} · ${i.vars.length} vars`))),
+        h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onclick: doImportScan }, 'Import selected'))));
+
+    const doPlan = async (apply, overwrite = []) => {
+      try {
+        state.plan = await api('POST', '/api/restore-all', { root: state.projectsRoot, apply, overwrite });
+        state.projResult = apply ? { ok: 'Done. Differing files were left alone unless you confirmed them.' } : null;
+        render();
+      } catch (e) { fail(e); }
+    };
+    const tags = { 'will-write': ['ok', 'will create'], written: ['ok', 'created'], identical: ['mute', 'identical'], replaced: ['ok', 'replaced'], differs: ['warn', 'differs'], 'missing-folder': ['mute', 'folder not found'], error: ['err', 'error'] };
+    const planList = state.plan && (state.plan.items.length === 0
+      ? h('p', { class: 'muted' }, 'None of your entries know which project folder they belong to. Entries imported with Scan do.')
+      : h('div', {},
+        state.plan.items.map((i) => {
+          const [cls, label] = tags[i.status] || ['mute', i.status];
+          return h('div', { class: 'result' }, h('span', { class: `tag ${cls}` }, label), h('b', {}, `${i.where}/${i.filename}`), h('span', { class: 'muted' }, ` · ${i.project}`),
+            i.reason && h('span', { class: 'muted' }, ` ${i.reason}`),
+            i.status === 'differs' && h('div', {}, diffView(i.diff, 'Replacing it would'),
+              h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => doPlan(true, [i.id]) }, 'Overwrite this file (old one kept encrypted)'))));
+        }),
+        !state.plan.apply && h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onclick: () => doPlan(true) }, 'Create the missing files'))));
+
+    const res = state.projResult && (state.projResult.error ? h('div', { class: 'notice err' }, state.projResult.error) : h('div', { class: 'notice ok' }, state.projResult.ok));
+    const need = !state.projectsRoot;
+    return h('div', { class: 'card' },
+      h('h2', {}, 'Projects folder'),
+      h('p', { class: 'muted' }, 'The folder that holds your project folders (for example your Desktop). The project name is guessed from the git remote, else the folder name.'),
+      h('div', { class: 'row' }, h('div', { class: 'grow' }, root), h('button', { class: 'btn', type: 'button', onclick: saveRoot }, 'Save folder')),
+      res,
+      h('h3', {}, 'Import from this laptop'),
+      h('p', { class: 'muted small' }, 'Finds .env files in your projects and adds them in one go. Only variable names are shown here; nothing is changed in your projects.'),
+      h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', disabled: need ? true : undefined, onclick: doScan }, 'Scan for env files')),
+      scanTable,
+      h('h3', {}, 'Restore onto this laptop'),
+      h('p', { class: 'muted small' }, 'Puts each saved file back in its project folder under the folder above. Preview first; files that already exist and differ are never replaced without your click.'),
+      h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', disabled: need ? true : undefined, onclick: () => doPlan(false) }, 'Preview restore')),
+      planList);
+  }
+
   // ---------- shell ----------
   function render() {
     topRight.hidden = !state.unlocked;
@@ -369,7 +441,7 @@
       topRight.hidden = true; return;
     }
     if (!state.unlocked) { root.replaceChildren(viewUnlock()); document.getElementById('pass')?.focus(); return; }
-    const main = state.view === 'form' ? viewForm() : state.view === 'transfer' ? viewTransfer() : viewDetail();
+    const main = state.view === 'form' ? viewForm() : state.view === 'transfer' ? viewTransfer() : state.view === 'projects' ? viewProjects() : viewDetail();
     root.replaceChildren(h('div', { class: 'layout' }, viewSide(), main));
   }
 
@@ -377,6 +449,7 @@
     try { await api('POST', '/api/lock', {}); } catch { /* ignore */ }
     state.unlocked = false; state.items = []; state.revealed = null; render();
   });
+  document.getElementById('btnProjects').addEventListener('click', () => { state.view = 'projects'; state.selected = null; render(); });
   document.getElementById('btnTransfer').addEventListener('click', () => { state.view = 'transfer'; state.selected = null; render(); });
 
   // The vault auto-locks when idle; poll status (does not count as activity).

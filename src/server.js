@@ -99,9 +99,9 @@ function createApp({
   function loadConfig() {
     try {
       const c = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      return { folder: typeof c.folder === 'string' ? c.folder : '' };
+      return { folder: typeof c.folder === 'string' ? c.folder : '', projectsRoot: typeof c.projectsRoot === 'string' ? c.projectsRoot : '' };
     } catch {
-      return { folder: '' };
+      return { folder: '', projectsRoot: '' };
     }
   }
 
@@ -172,9 +172,9 @@ function createApp({
 
   function parseEntryInput(b, requireAll) {
     const out = {};
-    for (const f of ['name', 'project', 'filename']) {
+    for (const f of ['name', 'project', 'filename', 'dirName', 'relPath']) {
       if (b[f] !== undefined) out[f] = b[f];
-      else if (requireAll) throw new HttpError(400, `${f} is required`);
+      else if (requireAll && ['name', 'project', 'filename'].includes(f)) throw new HttpError(400, `${f} is required`);
     }
     if (b.contentB64 !== undefined) {
       if (typeof b.contentB64 !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(b.contentB64) || b.contentB64.length > 1.5 * 1024 * 1024) {
@@ -199,6 +199,7 @@ function createApp({
         unlocked: vault.unlocked,
         idleSeconds: Math.round(idleMs / 1000),
         folder: loadConfig().folder,
+        projectsRoot: loadConfig().projectsRoot,
       });
     }
     if (method === 'POST' && (p === '/api/create' || p === '/api/unlock')) {
@@ -274,8 +275,32 @@ function createApp({
           throw new HttpError(400, 'Choose an absolute path to an existing folder');
         }
       }
-      atomicWrite(configFile, Buffer.from(JSON.stringify({ folder: b.path })));
+      atomicWrite(configFile, Buffer.from(JSON.stringify({ ...loadConfig(), folder: b.path })));
       return json(res, 200, { folder: b.path });
+    }
+    if (p === '/api/projects-root' && method === 'PUT') {
+      const b = await jsonBody(req);
+      if (typeof b.path !== 'string') throw new HttpError(400, 'path is required');
+      if (b.path !== '') {
+        const resolved = path.resolve(b.path);
+        if (!path.isAbsolute(b.path) || !fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+          throw new HttpError(400, 'Choose an absolute path to an existing folder');
+        }
+      }
+      atomicWrite(configFile, Buffer.from(JSON.stringify({ ...loadConfig(), projectsRoot: b.path })));
+      return json(res, 200, { projectsRoot: b.path });
+    }
+    if (method === 'POST' && p === '/api/scan') {
+      const b = await jsonBody(req);
+      return json(res, 200, vault.scan(b.root));
+    }
+    if (method === 'POST' && p === '/api/scan/import') {
+      const b = await jsonBody(req);
+      return json(res, 200, vault.importScanned(b.root, b.files));
+    }
+    if (method === 'POST' && p === '/api/restore-all') {
+      const b = await jsonBody(req);
+      return json(res, 200, vault.restoreAll(b.root, { apply: b.apply === true, overwrite: idSet(b.overwrite) }));
     }
     if (method === 'POST' && p === '/api/transfer/push') {
       const b = await jsonBody(req);

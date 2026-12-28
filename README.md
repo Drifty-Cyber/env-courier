@@ -22,6 +22,11 @@ On laptop A: **Add** each env (upload or paste, give it a name, project and the 
 
 On laptop B open an entry and use **Restore here** with the project folder. You get a byte-identical file. If a different file is already there you see which variable names differ (never values) and must confirm before it is replaced.
 
+### Bulk import and restore (the **Projects** tab)
+
+- **Import from this laptop:** save the folder that holds your projects (e.g. your Desktop) and press **Scan**. It lists every `.env*` file with the project name (from the git remote, else the folder name), shows variable names only, and imports the ones you tick. It skips `.env.example`-style templates, `node_modules`, `vendor`, build folders and symlinks, and only looks 5 levels deep. Each entry remembers its project folder and sub-folder (e.g. `apps/api`).
+- **Restore onto this laptop:** on laptop B, save the folder where your projects are cloned and press **Preview restore**. It shows what would be created, what is identical, what differs (variable names only) and which project folders are missing (it never creates project folders). **Create the missing files** writes only files that do not exist yet. A file that exists and differs is replaced only if you click **Overwrite this file**, and the old one is kept encrypted in `history/`.
+
 Nothing is overwritten silently in either direction. If the same entry differs on both sides you get a "differs" row with the variable names that changed and a button to take the other version. The replaced version is kept (encrypted) in `history/`. Deleting an entry also moves it into `history/`; delete that folder by hand if you want it gone for good.
 
 ## How it is protected
@@ -40,6 +45,7 @@ Nothing is overwritten silently in either direction. If the same entry differs o
 - Revealed or downloaded values pass through the browser (and your Downloads folder for exports/downloads). Delete downloads afterwards.
 - Deleting an entry here does not propagate to the other laptop (no tombstones yet).
 - Another local user or process that can read the terminal output could see the run token. Only a single trusted user is assumed.
+- Scan reads files only from the folder you choose, and the server re-reads them itself on import (the browser never supplies file contents). Project-guessing from a git remote only reads `.git/config`.
 - Single-user, single-machine tool: no HTTPS (loopback only).
 
 ## Develop
@@ -48,4 +54,6 @@ Nothing is overwritten silently in either direction. If the same entry differs o
 
 ## Later milestones (not built)
 
-Bulk scan of a folder for `.env*` files with the project guessed from the folder or git remote; restore into a whole project tree; a version browser; smarter merge when both laptops edited; optional direct Google Drive API.
+Milestone 1 (vault, transfer) and 2 (scan, restore into projects) are done.
+
+A version browser; delete propagation; smarter merge when both laptops edited; optional direct Google Drive API.
