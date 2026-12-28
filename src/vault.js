@@ -65,12 +65,16 @@ function cleanFilename(value) {
 }
 
 function cleanSegment(value, field) {
-  if (typeof value !== 'string') throw new VaultError(`${field} is invalid`, 'VALIDATION');
-  const v = value.trim();
-  if (!/^[A-Za-z0-9._ -]{1,100}$/.test(v) || v === '.' || v === '..' || /[. ]$/.test(v) || RESERVED_RE.test(v)) {
+  // One folder name. Windows-safe: no separators or reserved characters, no
+  // leading/trailing space, no trailing dot, no reserved device names.
+  if (
+    typeof value !== 'string' || value.length < 1 || value.length > 100 ||
+    /[\u0000-\u001f\u007f<>:"/\\|?*]/.test(value) || value === '.' || value === '..' ||
+    /^ /.test(value) || /[. ]$/.test(value) || RESERVED_RE.test(value)
+  ) {
     throw new VaultError(`${field} is not a safe folder name`, 'VALIDATION');
   }
-  return v;
+  return value;
 }
 
 function cleanRelPath(value) {
@@ -81,13 +85,38 @@ function cleanRelPath(value) {
   return parts.map((x) => cleanSegment(x, 'Sub-folder')).join('/');
 }
 
-// Optional "where this file lives" hint: project folder name plus a sub-folder.
+// Optional "where this file lives" hint: the project folder as a path relative
+// to the folder that was scanned (1 to 6 folder names, e.g. "CV App/group/site"),
+// plus a sub-folder inside the project. Entries saved by milestone 2 hold a
+// single folder name here, which is just a one-segment path.
 function cleanLoc(dirName, relPath) {
   if (dirName === undefined || dirName === null || dirName === '') {
-    if (relPath) throw new VaultError('Sub-folder needs a project folder name', 'VALIDATION');
+    if (relPath) throw new VaultError('Sub-folder needs a project folder', 'VALIDATION');
     return {};
   }
-  return { dirName: cleanSegment(dirName, 'Project folder'), relPath: cleanRelPath(relPath) };
+  if (typeof dirName !== 'string' || dirName.length > 600) throw new VaultError('Project folder is invalid', 'VALIDATION');
+  const parts = dirName.split('/');
+  if (parts.length > 6) throw new VaultError('Project folder is nested too deeply', 'VALIDATION');
+  return { dirName: parts.map((x) => cleanSegment(x, 'Project folder')).join('/'), relPath: cleanRelPath(relPath) };
+}
+
+// Walks down from `base` one folder at a time. Every folder that exists must be
+// a real directory, never a symlink or junction. Returns {dir}, {missing}.
+function resolveUnder(base, segments) {
+  let cur = base;
+  for (const seg of segments) {
+    const next = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(next);
+    } catch {
+      return { missing: path.relative(base, next).split(path.sep).join('/') };
+    }
+    if (st.isSymbolicLink()) throw new VaultError('A folder on the way is a link (symlink or junction); refusing to follow it', 'TARGET');
+    if (!st.isDirectory()) throw new VaultError('A folder on the way is actually a file', 'TARGET');
+    cur = next;
+  }
+  return { dir: cur };
 }
 
 function cleanContent(buf) {
@@ -254,52 +283,110 @@ function gitRepoName(projectDir) {
 }
 
 // Walks `root` (never following symlinks) for .env* files. Returns file
-// contents to the caller; they must not be sent to the client.
-function scanTree(root) {
-  const results = [];
-  let visited = 0;
+// contents to the caller only; they must not be sent to the client. Anything
+// that is left out is reported in `skipped` with the reason.
+function scanTree(root, limits = {}) {
+  const maxDepth = limits.maxDepth ?? SCAN_MAX_DEPTH;
+  const maxDirs = limits.maxDirs ?? SCAN_MAX_DIRS;
+  const maxFiles = limits.maxFiles ?? SCAN_MAX_FILES;
+  const out = { files: [], skipped: [], skippedMore: 0, limitFiles: false, limitDirs: false };
+  const skip = (rel, reason) => {
+    if (out.skipped.length < 200) out.skipped.push({ rel, reason });
+    else out.skippedMore += 1;
+  };
+  const relOf = (full) => path.relative(root, full).split(path.sep).join('/');
   const hasMarker = (dir) => PROJECT_MARKERS.some((m) => fs.existsSync(path.join(dir, m)));
+  let visited = 0;
   const walk = (dir, depth, projectDir) => {
-    if (visited++ > SCAN_MAX_DIRS || results.length >= SCAN_MAX_FILES) return;
+    if (visited >= maxDirs) {
+      out.limitDirs = true;
+      return;
+    }
+    visited += 1;
     let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      skip(relOf(dir) || '.', 'Folder could not be read');
+      return;
+    }
     if (!projectDir && dir !== root && hasMarker(dir)) projectDir = dir; // topmost project folder (monorepo friendly)
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      if (e.isSymbolicLink()) continue;
-      if (e.isDirectory()) {
-        if (depth < SCAN_MAX_DEPTH && !SKIP_DIRS.has(e.name)) walk(full, depth + 1, projectDir);
-      } else if (e.isFile() && ENV_NAME_RE.test(e.name) && !TEMPLATE_RE.test(e.name)) {
-        if (results.length >= SCAN_MAX_FILES) { results.truncated = true; return; }
-        // project folder: nearest marker folder, else the first folder under root
-        const rel = path.relative(root, full);
-        const parts = rel.split(path.sep);
-        if (parts.length < 2) continue; // a stray .env directly in the root belongs to no project
-        const pdir = projectDir || path.join(root, parts[0]);
-        const prel = path.relative(pdir, dir);
-        try {
-          const st = fs.statSync(full);
-          if (st.size > MAX_CONTENT) continue;
-          const content = fs.readFileSync(full);
-          if (content.includes(0)) continue;
-          const dirName = path.basename(pdir);
-          const relPath = prel ? prel.split(path.sep).join('/') : '';
-          cleanLoc(dirName, relPath); // skip folders with unusual names
-          results.push({
-            rel: parts.join('/'), dirName, relPath, filename: e.name, content,
-            project: cleanLabel(gitRepoName(pdir) || dirName, 'Project'),
-          });
-        } catch { /* skip unreadable or oddly named */ }
+      const rel = relOf(full);
+      if (e.isSymbolicLink()) {
+        let isDir = false;
+        try { isDir = fs.statSync(full).isDirectory(); } catch { /* dangling */ }
+        if ((isDir && !SKIP_DIRS.has(e.name)) || /^\.env/i.test(e.name)) skip(rel, 'Link (symlink or junction) not followed');
+        continue;
       }
+      if (e.isDirectory()) {
+        if (SKIP_DIRS.has(e.name)) continue;
+        if (depth >= maxDepth) {
+          skip(`${rel}/`, `Folder not searched: deeper than ${maxDepth} levels`);
+          continue;
+        }
+        walk(full, depth + 1, projectDir);
+        continue;
+      }
+      if (!e.isFile() || !/^\.env/i.test(e.name)) continue;
+      if (!ENV_NAME_RE.test(e.name)) {
+        skip(rel, 'File name not supported (names like .env or .env.local work)');
+        continue;
+      }
+      if (TEMPLATE_RE.test(e.name)) continue; // templates such as .env.example are skipped on purpose
+      const parts = rel.split('/');
+      if (parts.length < 2) {
+        skip(rel, 'Sits directly in the projects folder, not inside a project');
+        continue;
+      }
+      if (out.files.length >= maxFiles) {
+        out.limitFiles = true;
+        skip(rel, `Over the limit of ${maxFiles} files per scan`);
+        continue;
+      }
+      const pdir = projectDir || path.join(root, parts[0]);
+      const projPath = relOf(pdir);
+      const prel = path.relative(pdir, dir);
+      const relPath = prel ? prel.split(path.sep).join('/') : '';
+      let content;
+      try {
+        if (fs.statSync(full).size > MAX_CONTENT) {
+          skip(rel, 'Larger than 1 MiB');
+          continue;
+        }
+        content = fs.readFileSync(full);
+      } catch {
+        skip(rel, 'Could not be read');
+        continue;
+      }
+      if (content.includes(0)) {
+        skip(rel, 'Looks binary (contains NUL bytes)');
+        continue;
+      }
+      try {
+        cleanLoc(projPath, relPath);
+      } catch {
+        skip(rel, 'A folder name on the way is not supported (reserved name, trailing dot or space, or too long/deep)');
+        continue;
+      }
+      let project;
+      try {
+        project = cleanLabel(gitRepoName(pdir) || path.basename(pdir), 'Project');
+      } catch {
+        project = path.basename(pdir).slice(0, 100).replace(/[\u0000-\u001f\u007f]/g, '') || 'project';
+      }
+      out.files.push({ rel, dirName: projPath, relPath, filename: e.name, content, project });
     }
   };
   walk(root, 0, null);
-  return results;
+  return out;
 }
 
 class Vault {
-  constructor(home, { log2N = DEFAULT_LOG2N } = {}) {
+  constructor(home, { log2N = DEFAULT_LOG2N, scanLimits = {} } = {}) {
     this.home = home;
+    this.scanLimits = scanLimits;
     this.log2N = log2N;
     this.entriesDir = path.join(home, 'entries');
     this.historyDir = path.join(home, 'history');
@@ -615,14 +702,19 @@ class Vault {
 
   // ---------- scan a projects folder, and restore into it ----------
 
+  _findLocated(existing, f) {
+    // An entry is identified by where it lives: project path + sub-folder + file name.
+    return existing.find((e) => e.dirName === f.dirName && (e.relPath || '') === f.relPath && e.filename === f.filename);
+  }
+
   // Looks for .env* files under `rootInput`. Returns names only, never values.
   scan(rootInput) {
     this._need();
     const root = requireDir(rootInput, 'Projects folder');
-    const found = scanTree(root);
+    const r = scanTree(root, this.scanLimits);
     const existing = this._ids().map((id) => this._read(id)).filter(Boolean);
-    const items = found.map((f) => {
-      const match = existing.find((e) => e.dirName === f.dirName && (e.relPath || '') === f.relPath && e.filename === f.filename && e.project === f.project);
+    const items = r.files.map((f) => {
+      const match = this._findLocated(existing, f);
       let status = 'new';
       if (match) status = match.sha256 === sha256Hex(f.content) ? 'same' : 'differs';
       return {
@@ -630,7 +722,10 @@ class Vault {
         size: f.content.length, vars: varNames(f.content), status,
       };
     });
-    return { root, items: items.map(({ ...x }) => x), truncated: found.truncated === true };
+    return {
+      root, items, skipped: r.skipped, skippedMore: r.skippedMore,
+      limits: { files: r.limitFiles, folders: r.limitDirs }, truncated: r.limitFiles,
+    };
   }
 
   // Imports the chosen files (by path relative to root). The server re-reads
@@ -642,14 +737,21 @@ class Vault {
     }
     const root = requireDir(rootInput, 'Projects folder');
     const wanted = new Set(rels);
-    const found = scanTree(root).filter((f) => wanted.has(f.rel));
-    const report = { added: [], updated: [], unchanged: [], skipped: rels.length - found.length };
+    const scanned = scanTree(root, this.scanLimits);
+    const found = scanned.files.filter((f) => wanted.has(f.rel));
+    const foundRels = new Set(found.map((f) => f.rel));
+    const report = {
+      added: [], updated: [], unchanged: [],
+      skipped: rels.length - found.length,
+      skippedFiles: rels.filter((r) => !foundRels.has(r)).slice(0, 50),
+    };
     const existing = this._ids().map((id) => this._read(id)).filter(Boolean);
     for (const f of found) {
       const label = { name: f.filename, project: f.project, rel: f.rel };
-      const match = existing.find((e) => e.dirName === f.dirName && (e.relPath || '') === f.relPath && e.filename === f.filename && e.project === f.project);
+      const match = this._findLocated(existing, f);
       if (!match) {
-        this.add({ name: f.filename, project: f.project, filename: f.filename, content: f.content, dirName: f.dirName, relPath: f.relPath });
+        const e = this.add({ name: f.filename, project: f.project, filename: f.filename, content: f.content, dirName: f.dirName, relPath: f.relPath });
+        existing.push({ ...e });
         report.added.push(label);
       } else if (match.sha256 === sha256Hex(f.content)) {
         report.unchanged.push(label);
@@ -662,27 +764,45 @@ class Vault {
   }
 
   // Preview (apply=false) or perform (apply=true) putting every located entry
-  // back under `rootInput/<dirName>/<relPath>/<filename>`.
-  restoreAll(rootInput, { apply = false, overwrite = new Set() } = {}) {
+  // back under `rootInput/<project path>/<sub-folder>/<filename>`. `mapping`
+  // lets the caller point a project at a different folder on this laptop
+  // (project path -> absolute folder); nothing is ever guessed.
+  restoreAll(rootInput, { apply = false, overwrite = new Set(), mapping = null } = {}) {
     this._need();
     const root = requireDir(rootInput, 'Projects folder');
-    const out = { root, apply, items: [] };
+    const out = { root, apply, items: [], unlocated: 0 };
     for (const id of this._ids()) {
       const p = this._read(id);
-      if (!p || !p.dirName) continue;
-      const label = { id, name: p.name, project: p.project, filename: p.filename, where: [p.dirName, p.relPath].filter(Boolean).join('/') };
-      const dir = path.join(root, p.dirName, ...(p.relPath ? p.relPath.split('/') : []));
-      const rel = path.relative(root, dir);
-      if (rel.startsWith('..') || path.isAbsolute(rel)) {
-        out.items.push({ ...label, status: 'error', reason: 'Outside the projects folder' });
+      if (!p) continue;
+      if (!p.dirName) {
+        out.unlocated += 1;
         continue;
       }
-      let dst = null;
-      try { dst = fs.lstatSync(dir); } catch { /* missing */ }
-      if (!dst || !dst.isDirectory() || dst.isSymbolicLink()) {
-        out.items.push({ ...label, status: 'missing-folder' });
+      const label = { id, name: p.name, project: p.project, filename: p.filename, projectPath: p.dirName, where: [p.dirName, p.relPath].filter(Boolean).join('/') };
+      let base = root;
+      let segs = p.dirName.split('/');
+      if (mapping && Object.hasOwn(mapping, p.dirName)) {
+        try {
+          base = requireDir(mapping[p.dirName], 'Folder chosen for this project');
+        } catch (err) {
+          out.items.push({ ...label, status: 'error', reason: err.message });
+          continue;
+        }
+        segs = [];
+      }
+      if (p.relPath) segs = [...segs, ...p.relPath.split('/')];
+      let r;
+      try {
+        r = resolveUnder(base, segs);
+      } catch (err) {
+        out.items.push({ ...label, status: 'error', reason: err.message });
         continue;
       }
+      if (r.missing) {
+        out.items.push({ ...label, status: 'missing-folder', missing: r.missing });
+        continue;
+      }
+      const dir = r.dir;
       const target = path.join(dir, p.filename);
       const incoming = Buffer.from(p.contentB64, 'base64');
       let st = null;

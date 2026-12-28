@@ -117,7 +117,7 @@
   const pageHead = (ic, title, sub) => h('div', { class: 'page-head' }, h('div', { class: 'badge' }, icon(ic, 'lg')), h('div', {}, h('h2', {}, title), sub && h('p', {}, sub)));
 
   const state = {
-    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
+    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), mapping: {}, plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
     items: [], errors: [], search: '', selected: null, view: 'detail', // detail | form | transfer
     editing: null, revealed: null, transferResult: null, lastBundle: null,
   };
@@ -230,7 +230,7 @@
         listBox.append(h('button', {
           class: `item${state.selected === it.id && state.view === 'detail' ? ' active' : ''}`, type: 'button',
           onclick: () => { state.selected = it.id; state.view = 'detail'; state.revealed = null; render(); },
-        }, icon('file'), h('div', { class: 'txt' }, h('div', { class: 'n' }, it.name), h('div', { class: 's' }, `${it.filename} · ${it.vars.length} ${it.vars.length === 1 ? 'variable' : 'variables'}`))));
+        }, icon('file'), h('div', { class: 'txt' }, h('div', { class: 'n' }, it.name), h('div', { class: 's' }, `${it.dirName ? `${it.dirName}${it.relPath ? '/' + it.relPath : ''}/` : ''}${it.filename} · ${it.vars.length} ${it.vars.length === 1 ? 'var' : 'vars'}`))));
       }
     };
     search.addEventListener('input', () => { state.search = search.value; paint(); });
@@ -468,34 +468,60 @@
         await doScan();
       } catch (e) { fail(e); }
     };
-    const scanTable = state.scan && (state.scan.items.length === 0
-      ? empty('search', 'No env files found', 'Template files such as .env.example, and folders like node_modules, are skipped.', true)
-      : h('div', {},
-        state.scan.truncated && notice('warn', 'Showing the first 500 files only.'),
-        state.scan.items.map((i) => h('label', { class: 'result' },
-          h('input', { type: 'checkbox', checked: state.picks.has(i.rel) ? true : undefined, disabled: i.status === 'same' ? true : undefined, onchange: (ev) => { if (ev.target.checked) state.picks.add(i.rel); else state.picks.delete(i.rel); } }),
-          ' ', h('span', { class: `tag ${i.status === 'new' ? 'ok' : i.status === 'same' ? 'mute' : 'warn'}` }, i.status === 'differs' ? 'changed' : i.status),
-          h('b', {}, i.project), h('span', { class: 'muted' }, ` · ${i.rel} · ${i.vars.length} vars`))),
-        h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onclick: doImportScan }, ib('check', 'Import selected')))));
+    const skippedBox = (sc) => {
+      const lim = [];
+      if (sc.limits && sc.limits.files) lim.push('The limit of 500 files per scan was reached, so some files were not listed. Scan a smaller folder to see the rest.');
+      if (sc.limits && sc.limits.folders) lim.push('The limit of 20000 folders was reached, so the search stopped early. Scan a smaller folder.');
+      if (!sc.skipped.length && !lim.length) return null;
+      return h('div', {},
+        lim.map((t) => notice('warn', t)),
+        sc.skipped.length > 0 && h('div', { class: 'skipped' },
+          h('h3', {}, `Left out (${sc.skipped.length + (sc.skippedMore || 0)})`),
+          h('p', { class: 'muted small' }, 'These were not imported. Template files such as .env.example and folders like node_modules are skipped on purpose and not listed.'),
+          sc.skipped.map((x) => h('div', { class: 'result' }, h('span', { class: 'tag mute' }, 'left out'), h('code', {}, x.rel), h('span', { class: 'muted small' }, x.reason))),
+          sc.skippedMore > 0 && h('p', { class: 'muted small' }, `and ${sc.skippedMore} more.`)));
+    };
+    const scanTable = state.scan && h('div', {},
+      state.scan.items.length === 0
+        ? empty('search', 'No env files found', 'Check the left-out list below, or choose another folder.', true)
+        : h('div', {},
+          state.scan.items.map((i) => h('label', { class: 'result' },
+            h('input', { type: 'checkbox', checked: state.picks.has(i.rel) ? true : undefined, disabled: i.status === 'same' ? true : undefined, onchange: (ev) => { if (ev.target.checked) state.picks.add(i.rel); else state.picks.delete(i.rel); } }),
+            ' ', h('span', { class: `tag ${i.status === 'new' ? 'ok' : i.status === 'same' ? 'mute' : 'warn'}` }, i.status === 'differs' ? 'changed' : i.status),
+            h('b', {}, i.project), h('code', {}, i.rel), h('span', { class: 'muted' }, `${i.vars.length} vars`))),
+          h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onclick: doImportScan }, ib('check', 'Import selected')))),
+      skippedBox(state.scan));
 
     const doPlan = async (apply, overwrite = []) => {
       try {
-        state.plan = await api('POST', '/api/restore-all', { root: state.projectsRoot, apply, overwrite });
+        state.plan = await api('POST', '/api/restore-all', { root: state.projectsRoot, apply, overwrite, mapping: state.mapping });
         state.projResult = apply ? { ok: 'Done. Differing files were left alone unless you confirmed them.' } : null;
         render();
       } catch (e) { fail(e); }
     };
     const tags = { 'will-write': ['ok', 'will create'], written: ['ok', 'created'], identical: ['mute', 'identical'], replaced: ['ok', 'replaced'], differs: ['warn', 'differs'], 'missing-folder': ['mute', 'folder not found'], error: ['err', 'error'] };
+    const missingProjects = state.plan ? [...new Set(state.plan.items.filter((i) => i.status === 'missing-folder').map((i) => i.projectPath))] : [];
+    const chooser = (pp) => {
+      const inp = h('input', { type: 'text', value: state.mapping[pp] || '', placeholder: 'C:\\Users\\you\\Desktop\\where-it-lives-now', 'aria-label': `Folder for ${pp}` });
+      return h('div', { class: 'route', 'data-project': pp },
+        h('div', {}, h('b', {}, 'Project folder not found: '), h('code', {}, pp)),
+        h('p', {}, 'If this project is somewhere else on this laptop, pick its folder. Its files will go inside it, in the same sub-folders as before. Nothing is guessed.'),
+        h('div', { class: 'row' }, h('div', { class: 'grow' }, inp),
+          h('button', { class: 'btn small', type: 'button', onclick: () => { const v = inp.value.trim(); if (v) state.mapping[pp] = v; else delete state.mapping[pp]; doPlan(false); } }, 'Use this folder')));
+    };
     const planList = state.plan && (state.plan.items.length === 0
       ? empty('layers', 'Nothing to place yet', 'None of your entries know their project folder. Entries imported with Scan do.', true)
       : h('div', {},
+        state.plan.unlocated > 0 && notice('warn', `${state.plan.unlocated} saved ${state.plan.unlocated === 1 ? 'file has' : 'files have'} no project folder and ${state.plan.unlocated === 1 ? 'is' : 'are'} not listed here. Restore ${state.plan.unlocated === 1 ? 'it' : 'them'} one by one from the Vault tab.`),
         state.plan.items.map((i) => {
           const [cls, label] = tags[i.status] || ['mute', i.status];
-          return h('div', { class: 'result' }, h('span', { class: `tag ${cls}` }, label), h('b', {}, `${i.where}/${i.filename}`), h('span', { class: 'muted' }, ` · ${i.project}`),
-            i.reason && h('span', { class: 'muted' }, ` ${i.reason}`),
+          return h('div', { class: 'result' }, h('span', { class: `tag ${cls}` }, label), h('code', {}, `${i.where}/${i.filename}`), h('span', { class: 'muted' }, i.project),
+            i.status === 'missing-folder' && h('span', { class: 'muted small' }, `no folder "${i.missing}"`),
+            i.reason && h('span', { class: 'muted small' }, i.reason),
             i.status === 'differs' && h('div', {}, diffView(i.diff, 'Replacing it would'),
               h('div', { class: 'row' }, h('button', { class: 'btn small', type: 'button', onclick: () => doPlan(true, [i.id]) }, 'Overwrite this file (old one kept encrypted)'))));
         }),
+        missingProjects.map(chooser),
         !state.plan.apply && h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onclick: () => doPlan(true) }, ib('check', 'Create the missing files')))));
 
     const res = state.projResult && (state.projResult.error ? notice('err', state.projResult.error) : notice('ok', state.projResult.ok));

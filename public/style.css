@@ -217,3 +217,7 @@ label.result { cursor: pointer; align-items: center; }
 @media (forced-colors: active) {
   .btn, .card, .item.active, .tag { border: 1px solid CanvasText; }
 }
+
+.result code { font-size: 12.5px; }
+.skipped .result { align-items: baseline; }
+.route[data-project] { margin-top: var(--s3); }

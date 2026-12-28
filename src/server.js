@@ -300,7 +300,14 @@ function createApp({
     }
     if (method === 'POST' && p === '/api/restore-all') {
       const b = await jsonBody(req);
-      return json(res, 200, vault.restoreAll(b.root, { apply: b.apply === true, overwrite: idSet(b.overwrite) }));
+      let mapping = null;
+      if (b.mapping !== undefined) {
+        const ok = b.mapping && typeof b.mapping === 'object' && !Array.isArray(b.mapping) && Object.keys(b.mapping).length <= 500 &&
+          Object.values(b.mapping).every((v) => typeof v === 'string');
+        if (!ok) throw new HttpError(400, 'Invalid folder mapping');
+        mapping = b.mapping;
+      }
+      return json(res, 200, vault.restoreAll(b.root, { apply: b.apply === true, overwrite: idSet(b.overwrite), mapping }));
     }
     if (method === 'POST' && p === '/api/transfer/push') {
       const b = await jsonBody(req);
