@@ -117,7 +117,7 @@
   const pageHead = (ic, title, sub) => h('div', { class: 'page-head' }, h('div', { class: 'badge' }, icon(ic, 'lg')), h('div', {}, h('h2', {}, title), sub && h('p', {}, sub)));
 
   const state = {
-    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), mapping: {}, versions: null, trash: null, plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
+    token: TOKEN, projectsRoot: '', scan: null, picks: new Set(), mapping: {}, versions: null, trash: null, leftovers: [], plan: null, projResult: null, initialized: null, unlocked: false, folder: '',
     items: [], errors: [], search: '', selected: null, view: 'detail', // detail | form | transfer
     editing: null, revealed: null, transferResult: null, lastBundle: null,
   };
@@ -243,7 +243,7 @@
       listBox,
       h('hr', { class: 'divider' }),
       h('button', { class: `btn ghost small${state.view === 'trash' ? ' active' : ''}`, type: 'button', onclick: async () => {
-        try { state.trash = (await api('GET', '/api/trash')).items; state.view = 'trash'; state.selected = null; render(); } catch (e) { toast(e.message); }
+        try { state.trash = (await api('GET', '/api/trash')).items; state.leftovers = (await api('GET', '/api/leftovers')).items; state.view = 'trash'; state.selected = null; render(); } catch (e) { toast(e.message); }
       } }, ib('trash', 'Deleted entries')));
   }
 
@@ -371,23 +371,39 @@
   // ---------- deleted entries ----------
   function viewTrash() {
     const items = state.trash || [];
-    const reload = async () => { state.trash = (await api('GET', '/api/trash')).items; await refresh(); render(); };
+    const reload = async () => { state.trash = (await api('GET', '/api/trash')).items; state.leftovers = (await api('GET', '/api/leftovers')).items; await refresh(); render(); };
+    const removes = (w) => (w.versions || w.backups ? `Deleting it for good also removes ${w.versions} earlier version${w.versions === 1 ? '' : 's'}${w.backups ? ` and ${w.backups} replaced-file backup${w.backups === 1 ? '' : 's'}` : ''} of this entry.` : 'No earlier versions are kept for it.');
     return h('div', { class: 'card' },
       pageHead('trash', 'Deleted entries', 'Deleting an entry moves it here, still encrypted. Bring it back, or delete it for good. Deleting also reaches your other laptop the next time you send and receive.'),
       items.length === 0 ? empty('check', 'Nothing deleted', 'Deleted entries will appear here.', true)
         : h('div', {}, items.map((t) => {
           let armed = false;
           const purge = h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
-            if (!armed) { armed = true; purge.textContent = 'Click again to delete for good'; setTimeout(() => { armed = false; purge.replaceChildren(...ib('trash', 'Delete for good')); }, 4000); return; }
-            try { await api('DELETE', `/api/trash/${t.tid}`); await reload(); toast('Deleted for good'); } catch (e) { toast(e.message); }
+            if (!armed) { armed = true; purge.textContent = t.willRemove.versions || t.willRemove.backups ? `Click again: removes it and ${t.willRemove.versions + t.willRemove.backups} older item${t.willRemove.versions + t.willRemove.backups === 1 ? '' : 's'}` : 'Click again to delete for good'; setTimeout(() => { armed = false; purge.replaceChildren(...ib('trash', 'Delete for good')); }, 4000); return; }
+            try { const r = await api('DELETE', `/api/trash/${t.tid}`); await reload(); toast(`Deleted for good${r.removedVersions ? ` (with ${r.removedVersions} earlier version${r.removedVersions === 1 ? '' : 's'})` : ''}`); } catch (e) { toast(e.message); }
           } }, ib('trash', 'Delete for good'));
           return h('div', { class: 'result' },
             h('b', {}, t.name), h('span', { class: 'muted' }, t.project), h('code', {}, [t.dirName, t.relPath, t.filename].filter(Boolean).join('/')),
             h('span', { class: 'muted small' }, `Deleted ${fmtDate(t.deletedAt)} · ${t.vars.length} vars`),
+            h('span', { class: 'muted small' }, removes(t.willRemove)),
             h('div', { class: 'row' },
               h('button', { class: 'btn small', type: 'button', disabled: t.idTaken ? true : undefined, onclick: async () => {
                 try { const r = await api('POST', `/api/trash/${t.tid}/restore`, {}); await reload(); state.selected = r.id; state.view = 'detail'; render(); toast('Brought back'); } catch (e) { toast(e.message); }
               } }, ib('tray', 'Bring it back')), purge));
+        })),
+      state.leftovers.length > 0 && h('div', {},
+        h('hr', { class: 'divider' }),
+        h('h3', {}, 'Left over from earlier deletions'),
+        h('p', { class: 'muted small' }, 'Older versions of entries that were deleted for good before this was cleaned up. They are still stored (encrypted) but nothing else shows them. Nothing here is removed unless you remove it.'),
+        state.leftovers.map((l) => {
+          let armed = false;
+          const rm = h('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+            if (!armed) { armed = true; rm.textContent = 'Click again to remove them'; setTimeout(() => { armed = false; rm.replaceChildren(...ib('trash', 'Remove these versions')); }, 4000); return; }
+            try { const r = await api('DELETE', `/api/leftovers/${l.id}`); await reload(); toast(`Removed ${r.removedVersions} earlier version${r.removedVersions === 1 ? '' : 's'}`); } catch (e) { toast(e.message); }
+          } }, ib('trash', 'Remove these versions'));
+          return h('div', { class: 'result' }, h('b', {}, l.name), h('span', { class: 'muted' }, l.project), h('code', {}, l.filename),
+            h('span', { class: 'muted small' }, `${l.willRemove.versions} earlier version${l.willRemove.versions === 1 ? '' : 's'}${l.willRemove.backups ? ` and ${l.willRemove.backups} replaced-file backup${l.willRemove.backups === 1 ? '' : 's'}` : ''} · newest ${fmtDate(l.newest)} · ${l.vars.length} vars`),
+            h('div', { class: 'row' }, rm));
         })));
   }
 
@@ -462,11 +478,11 @@
     for (const c of res.conflicts || []) {
       const k = c.kind || 'differs';
       let msg; let btn;
-      if (k === 'deleted-elsewhere') { msg = 'Deleted on the other laptop, but you changed it here since.'; btn = 'Delete it here too (kept under Deleted)'; }
+      if (k === 'deleted-elsewhere') { msg = 'Deleted on the other laptop, but this copy holds work that laptop did not have (an edit, a rename or a move).'; btn = 'Delete it here too (kept under Deleted)'; }
       else if (k === 'edited-after-delete') {
-        if (kind === 'push') { msg = 'Deleted on the other laptop, but changed here since.'; btn = 'Keep mine (cancels the deletion there)'; }
+        if (kind === 'push') { msg = 'Deleted on the other laptop, but this copy holds work that laptop did not have (or was brought back).'; btn = 'Keep mine (cancels the deletion there)'; }
         else { msg = 'You deleted this, but it was changed on the other laptop since.'; btn = 'Bring it back'; }
-      } else if (k === 'folder-edited-after-delete') { msg = 'You deleted this, but the folder copy was changed later.'; btn = 'Delete it from the folder anyway'; }
+      } else if (k === 'folder-edited-after-delete') { msg = 'You deleted this, but the folder copy holds work you did not have. It will be kept under Deleted if you delete it anyway.'; btn = 'Delete it from the folder anyway'; }
       else {
         msg = kind === 'push' ? (c.localIsNewer ? 'Your copy is newer.' : 'The folder copy is newer.') : (c.incomingIsNewer ? 'Incoming is newer.' : 'Your copy is newer.');
         btn = kind === 'push' ? 'Overwrite the folder copy' : 'Take incoming (keeps mine in history)';

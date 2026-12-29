@@ -264,10 +264,12 @@ function createApp({
         return json(res, 200, vault.restoreTrash(tm[1]));
       }
       if (!tm[2] && method === 'DELETE') {
-        vault.purgeTrash(tm[1]);
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, ...vault.purgeTrash(tm[1]) });
       }
     }
+    if (method === 'GET' && p === '/api/leftovers') return json(res, 200, { items: vault.leftovers() });
+    const lm = /^\/api\/leftovers\/([0-9a-f]{32})$/.exec(p);
+    if (lm && method === 'DELETE') return json(res, 200, { ok: true, ...vault.purgeLeftover(lm[1]) });
 
     const m = /^\/api\/entries\/([0-9a-f]{32})(?:\/(content|restore))?$/.exec(p);
     if (m) {

@@ -159,6 +159,7 @@ function validatePayload(p) {
     sha256: sha256Hex(content),
     createdAt: new Date(p.createdAt).toISOString(),
     updatedAt: new Date(p.updatedAt).toISOString(),
+    ...(Number.isInteger(p.rev) && p.rev > 0 && p.rev < 1000000 ? { rev: p.rev } : {}),
   };
 }
 
@@ -242,25 +243,53 @@ function sameEntry(a, b) {
   );
 }
 
-// A deletion marker. It says "this entry, as of this content, was deleted".
-function validateTomb(t) {
-  if (!t || typeof t !== 'object' || t.v !== 1) throw new VaultError('Unknown deletion marker format', 'FORMAT');
-  if (typeof t.id !== 'string' || !ID_RE.test(t.id)) throw new VaultError('Bad entry id', 'FORMAT');
-  if (!isIso(t.deletedAt) || !isIso(t.entryUpdatedAt)) throw new VaultError('Bad timestamps', 'FORMAT');
-  if (typeof t.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(t.sha256)) throw new VaultError('Bad hash', 'FORMAT');
-  const label = (v) => (typeof v === 'string' ? v.slice(0, 100).replace(/[\u0000-\u001f\u007f]/g, '') : '');
-  return {
-    v: 1, id: t.id, deletedAt: new Date(t.deletedAt).toISOString(), entryUpdatedAt: new Date(t.entryUpdatedAt).toISOString(),
-    sha256: t.sha256, name: label(t.name), project: label(t.project),
-  };
+const MAX_KNOWN = 64;
+const HEX64 = /^[0-9a-f]{64}$/;
+const tombLabel = (v) => (typeof v === 'string' ? v.slice(0, 100).replace(/[\u0000-\u001f\u007f]/g, '') : '');
+
+// Identity of one version of an entry: content plus name, project, file name and location.
+// It does not include timestamps, so it does not depend on any clock.
+function fingerprint(e) {
+  return sha256Hex(Buffer.from(JSON.stringify([e.sha256, e.name, e.project, e.filename, e.dirName || '', e.relPath || '']), 'utf8'));
 }
 
-// True when the deletion marker `t` covers entry version `e`: that exact version or an
-// older one (copies keep their timestamp). Anything with a newer timestamp, including an
-// undelete or an edit made after the deletion, is a later decision and is never overridden
-// silently.
+// A deletion marker. It says "this entry was deleted, and these are the exact versions the
+// deleting laptop had": `fp` is the deleted version, `known` are earlier versions it held.
+// v1 markers (older) only carry the content hash and labels.
+function validateTomb(t) {
+  if (!t || typeof t !== 'object' || (t.v !== 1 && t.v !== 2)) throw new VaultError('Unknown deletion marker format', 'FORMAT');
+  if (typeof t.id !== 'string' || !ID_RE.test(t.id)) throw new VaultError('Bad entry id', 'FORMAT');
+  if (!isIso(t.deletedAt) || !isIso(t.entryUpdatedAt)) throw new VaultError('Bad timestamps', 'FORMAT');
+  if (typeof t.sha256 !== 'string' || !HEX64.test(t.sha256)) throw new VaultError('Bad hash', 'FORMAT');
+  const out = {
+    v: t.v, id: t.id, deletedAt: new Date(t.deletedAt).toISOString(), entryUpdatedAt: new Date(t.entryUpdatedAt).toISOString(),
+    sha256: t.sha256, name: tombLabel(t.name), project: tombLabel(t.project),
+  };
+  if (t.v === 2) {
+    if (typeof t.fp !== 'string' || !HEX64.test(t.fp)) throw new VaultError('Bad fingerprint', 'FORMAT');
+    if (!Array.isArray(t.known) || t.known.length > MAX_KNOWN || !t.known.every((k) => typeof k === 'string' && HEX64.test(k))) {
+      throw new VaultError('Bad list of known versions', 'FORMAT');
+    }
+    if (!Number.isInteger(t.rev) || t.rev < 0 || t.rev >= 1000000) throw new VaultError('Bad revision', 'FORMAT');
+    out.fp = t.fp;
+    out.known = [...new Set(t.known)];
+    out.rev = t.rev;
+  }
+  return out;
+}
+
+// True when deletion marker `t` may delete entry version `e` without asking: only when the
+// deleting laptop provably had that exact version (or an earlier one it held) and `e` was not
+// brought back after the deletion. Divergent work, even with an older timestamp, is never
+// covered. Clocks are not used for v2 markers. A v1 marker cannot prove more than content,
+// name and project, and still needs a timestamp for the undelete case.
 function covers(t, e) {
-  return e.updatedAt <= t.entryUpdatedAt;
+  if (t.v === 2) {
+    if ((e.rev || 0) > t.rev) return false; // brought back after the deletion
+    const fp = fingerprint(e);
+    return fp === t.fp || t.known.includes(fp);
+  }
+  return e.sha256 === t.sha256 && tombLabel(e.name) === t.name && tombLabel(e.project) === t.project && e.updatedAt <= t.entryUpdatedAt;
 }
 
 function meta(p) {
@@ -532,8 +561,35 @@ class Vault {
     try { fs.unlinkSync(this._tombPath(id)); } catch { /* none */ }
   }
 
+  // Fingerprints of the earlier versions this laptop held (newest first), recorded in the marker.
+  _knownFps(id, current) {
+    const re = new RegExp(`^${id}-(\\d{10,16})\\.ecv$`);
+    const files = fs.readdirSync(this.historyDir).map((n) => ({ n, m: re.exec(n) })).filter((x) => x.m)
+      .sort((a, b) => Number(b.m[1]) - Number(a.m[1]));
+    const out = [];
+    for (const f of files) {
+      if (out.length >= MAX_KNOWN) break;
+      try {
+        const fp = fingerprint(this._decryptFile(path.join(this.historyDir, f.n)));
+        if (fp !== current && !out.includes(fp)) out.push(fp);
+      } catch { /* unreadable: not provable, so not listed */ }
+    }
+    return out;
+  }
+
   _tombFor(p) {
-    return { v: 1, id: p.id, deletedAt: new Date().toISOString(), entryUpdatedAt: p.updatedAt, sha256: p.sha256, name: p.name, project: p.project };
+    const fp = fingerprint(p);
+    return {
+      v: 2, id: p.id, deletedAt: new Date().toISOString(), entryUpdatedAt: p.updatedAt, sha256: p.sha256, name: p.name, project: p.project,
+      fp, known: this._knownFps(p.id, fp), rev: p.rev || 0,
+    };
+  }
+
+  // Keeps a copy of an entry version (for example a folder copy about to be deleted) in the encrypted trash.
+  _trashPayload(p) {
+    let ts = Date.now();
+    while (fs.existsSync(path.join(this.historyDir, `${p.id}-deleted-${ts}.ecv`))) ts += 1;
+    atomicWrite(path.join(this.historyDir, `${p.id}-deleted-${ts}.ecv`), this._need().encrypt(MAGIC_ENTRY, Buffer.from(JSON.stringify(p), 'utf8')));
   }
 
   _ids() {
@@ -695,7 +751,7 @@ class Vault {
     const now = new Date().toISOString();
     const next = RESTORE_BACKUP_RE.test(vid)
       ? { ...cur, contentB64: old.contentB64, sha256: old.sha256, updatedAt: now }
-      : { ...old, id, createdAt: cur.createdAt, updatedAt: now };
+      : { ...old, id, createdAt: cur.createdAt, updatedAt: now, ...(cur.rev ? { rev: cur.rev } : {}) };
     const valid = validatePayload(next);
     this._archive(id);
     this._writePayload(valid);
@@ -711,17 +767,76 @@ class Vault {
 
   // ---------- deleted entries ----------
 
+  // One pass over history/: earlier versions per id, trash items per id, replaced-file backups.
+  _inventory() {
+    const inv = { versions: new Map(), trash: new Map(), backups: [], live: new Map(), orphans: new Map() };
+    const vre = /^([0-9a-f]{32})-(\d{10,16})$/;
+    const keyOf = (p) => [p.project, p.filename, p.dirName || '', p.relPath || ''].join('\u0000');
+    for (const id of this._ids()) {
+      try { inv.live.set(id, keyOf(this._decryptFile(this._file(id)))); } catch { inv.live.set(id, null); }
+    }
+    for (const file of fs.readdirSync(this.historyDir)) {
+      if (!file.endsWith('.ecv')) continue;
+      const base = file.slice(0, -4);
+      const full = path.join(this.historyDir, file);
+      let m;
+      if ((m = DELETED_RE.exec(base))) {
+        let p = null; try { p = this._decryptFile(full); } catch { /* unreadable */ }
+        if (!inv.trash.has(m[1])) inv.trash.set(m[1], []);
+        inv.trash.get(m[1]).push({ tid: base, file: full, p, key: p ? keyOf(p) : null });
+      } else if ((m = vre.exec(base))) {
+        if (!inv.versions.has(m[1])) inv.versions.set(m[1], []);
+        inv.versions.get(m[1]).push({ file: full, ts: Number(m[2]) });
+      } else if (RESTORE_BACKUP_RE.test(base)) {
+        let p = null; try { p = this._decryptFile(full); } catch { /* unreadable */ }
+        inv.backups.push({ file: full, key: p ? keyOf(p) : null });
+      }
+    }
+    for (const [id, list] of inv.versions) {
+      if (inv.live.has(id) || inv.trash.has(id)) continue;
+      list.sort((x, y) => y.ts - x.ts);
+      let p = null;
+      for (const v of list) { try { p = this._decryptFile(v.file); break; } catch { /* try the next */ } }
+      inv.orphans.set(id, { list, p, key: p ? keyOf(p) : null });
+    }
+    return inv;
+  }
+
+  // What removing the history of `id` would remove. Versions go only when the id is not live
+  // and no other deleted item of it remains. A replaced-file backup goes only when its
+  // location belongs to this entry alone (no live entry, other deleted item or leftover
+  // group claims it).
+  _purgePlan(inv, id, key, exceptTid) {
+    const plan = { versions: [], backups: [] };
+    if (inv.live.has(id)) return plan;
+    if ((inv.trash.get(id) || []).some((t) => t.tid !== exceptTid)) return plan;
+    plan.versions = (inv.versions.get(id) || []).map((v) => v.file);
+    if (key) {
+      let shared = false;
+      for (const k of inv.live.values()) if (k === key) shared = true;
+      for (const [tid2, list] of inv.trash) if (tid2 !== id) for (const t of list) if (t.key === key) shared = true;
+      for (const [oid, o] of inv.orphans) if (oid !== id && o.key === key) shared = true;
+      if (!shared) plan.backups = inv.backups.filter((b) => b.key === key).map((b) => b.file);
+    }
+    return plan;
+  }
+
   trash() {
     this._need();
+    const inv = this._inventory();
     const items = [];
-    for (const file of fs.readdirSync(this.historyDir)) {
-      const m = DELETED_RE.exec(file.endsWith('.ecv') ? file.slice(0, -4) : '');
-      if (!m) continue;
-      try {
-        const p = this._decryptFile(path.join(this.historyDir, file));
+    for (const [id, list] of inv.trash) {
+      for (const t of list) {
+        if (!t.p) continue; // unreadable: leave it
+        const p = t.p;
         const mt = meta(p);
-        items.push({ tid: file.slice(0, -4), id: p.id, name: p.name, project: p.project, filename: p.filename, dirName: p.dirName || '', relPath: p.relPath || '', size: mt.size, vars: mt.vars, deletedAt: new Date(Number(m[2])).toISOString(), idTaken: !!this._read(p.id) });
-      } catch { /* unreadable: leave it */ }
+        const plan = this._purgePlan(inv, id, t.key, t.tid);
+        items.push({
+          tid: t.tid, id: p.id, name: p.name, project: p.project, filename: p.filename, dirName: p.dirName || '', relPath: p.relPath || '',
+          size: mt.size, vars: mt.vars, deletedAt: new Date(Number(DELETED_RE.exec(t.tid)[2])).toISOString(), idTaken: !!this._read(p.id),
+          willRemove: { versions: plan.versions.length, backups: plan.backups.length },
+        });
+      }
     }
     items.sort((a, b) => (a.deletedAt < b.deletedAt ? 1 : -1));
     return items;
@@ -739,18 +854,57 @@ class Vault {
     const f = this._trashFile(tid);
     const p = this._decryptFile(f);
     if (this._read(p.id)) throw new VaultError('An entry with this id already exists', 'EXISTS', 409);
-    // A fresh timestamp makes it newer than the deletion, so other laptops treat it as a change,
-    // not as something to delete again.
-    const back = { ...p, updatedAt: new Date().toISOString() };
+    // A fresh timestamp and a higher revision make it newer than the deletion, so other laptops
+    // treat it as a change, not as something to delete again.
+    const back = { ...p, updatedAt: new Date().toISOString(), rev: (p.rev || 0) + 1 };
     this._writePayload(back);
     this._removeTomb(p.id);
     fs.unlinkSync(f);
     return meta(back);
   }
 
+  // Permanent. Removes this deleted copy and, when nothing else can reach them, the entry's
+  // earlier versions and the replaced-file backups that belong to it alone. The deletion
+  // marker stays so sync keeps working.
   purgeTrash(tid) {
     this._need();
-    fs.unlinkSync(this._trashFile(tid)); // permanent; the deletion marker stays so sync keeps working
+    const f = this._trashFile(tid);
+    const m = DELETED_RE.exec(tid);
+    const inv = this._inventory();
+    const mine = (inv.trash.get(m[1]) || []).find((t) => t.tid === tid);
+    const plan = this._purgePlan(inv, m[1], mine ? mine.key : null, tid);
+    fs.unlinkSync(f);
+    for (const x of [...plan.versions, ...plan.backups]) { try { fs.unlinkSync(x); } catch { /* already gone */ } }
+    return { removedVersions: plan.versions.length, removedBackups: plan.backups.length };
+  }
+
+  // History left behind by an earlier "delete for good" (before it removed versions): earlier
+  // versions of entries that are neither live nor in Deleted. Listed, never removed automatically.
+  leftovers() {
+    this._need();
+    const inv = this._inventory();
+    const items = [];
+    for (const [id, o] of inv.orphans) {
+      const plan = this._purgePlan(inv, id, o.key, null);
+      items.push({
+        id, name: o.p ? o.p.name : '(unreadable)', project: o.p ? o.p.project : '', filename: o.p ? o.p.filename : '',
+        vars: o.p ? varNames(Buffer.from(o.p.contentB64, 'base64')) : [],
+        newest: new Date(o.list[0].ts).toISOString(), willRemove: { versions: plan.versions.length, backups: plan.backups.length },
+      });
+    }
+    items.sort((a, b) => (a.newest < b.newest ? 1 : -1));
+    return items;
+  }
+
+  purgeLeftover(id) {
+    this._need();
+    if (typeof id !== 'string' || !ID_RE.test(id)) throw new VaultError('Bad id', 'VALIDATION');
+    const inv = this._inventory();
+    const o = inv.orphans.get(id);
+    if (!o) throw new VaultError('Nothing left over for this id (it is live again, or still in Deleted)', 'NOT_FOUND', 404);
+    const plan = this._purgePlan(inv, id, o.key, null);
+    for (const x of [...plan.versions, ...plan.backups]) { try { fs.unlinkSync(x); } catch { /* already gone */ } }
+    return { removedVersions: plan.versions.length, removedBackups: plan.backups.length };
   }
 
   // ---------- transfer: export file ----------
@@ -936,6 +1090,7 @@ class Vault {
             report.conflicts.push({ ...label, kind: 'folder-edited-after-delete', deletedAt: t.deletedAt, remoteUpdated: f.updatedAt });
             continue;
           }
+          if (!covers(t, f)) this._trashPayload(f); // a differing copy the user chose to delete is kept, encrypted, under Deleted
           fs.unlinkSync(ecv); // do not leave deleted secrets lying in the synced folder
           report.removedFromFolder.push(label);
         }

@@ -152,7 +152,9 @@ Left: your entries grouped by project, with a search box (name, project, file na
 - **Put it back in a project**: type a project folder (an absolute path) and press **Restore here** to write the file there. If a different file is already there, you see which variable **names** were added, removed or changed (never values) and you must confirm before it is replaced. The file that gets replaced is kept, encrypted, in History.
 - **History**: press **Show earlier versions** to list every earlier version, plus any file that a restore replaced in a project folder. For each you see which variable names would change if you restored it. You can **Restore this version** (the version it replaces is also kept, so a restore can be undone), **Download** it, or **Delete** it for good (second click to confirm). The newest 30 versions per entry are kept.
 
-**Deleted entries** (under the list): everything you deleted, still encrypted. **Bring it back**, or **Delete for good** (second click to confirm, cannot be undone).
+**Deleted entries** (under the list): everything you deleted, still encrypted. **Bring it back**, or **Delete for good** (second click to confirm, cannot be undone). Each item says what deleting it for good also removes: the entry's earlier versions and any replaced-file backups that belong to it alone. History is never removed while the entry is live again or another deleted copy of it remains, and a backup that could belong to another entry (same project and file name) is kept.
+
+**Left over from earlier deletions** appears under Deleted entries only if older versions of an entry that was deleted for good before this was fixed are still stored. They are listed, never removed automatically, and you can remove each group yourself.
 
 ### Projects
 
@@ -240,7 +242,8 @@ The tool is not a background sync client. You press the buttons when you want to
 
 - Changed a file on A: scan or edit it, then **Send to folder**. On B: **Receive from folder**.
 - Entries are matched by their id, so the same entry is recognised on both laptops. Edits keep earlier versions in History.
-- **Deleting** an entry creates an encrypted deletion marker. When the other laptop receives it, the entry moves into its **Deleted entries**, and the encrypted copy is removed from the synced folder so deleted secrets do not linger in the cloud. An old export file cannot bring a deleted entry back.
+- **Deleting** an entry creates an encrypted deletion marker. The marker records exactly which versions the deleting laptop had (the deleted one, plus up to 64 earlier ones, as one-way fingerprints of content, name, project, file name and location). The other laptop deletes without asking only when its copy is one of those versions. When it is, the entry moves into its **Deleted entries**, and the encrypted copy is removed from the synced folder so deleted secrets do not linger in the cloud. An old export file cannot bring a deleted entry back.
+- Anything else, such as an edit, a rename or a move that the deleting laptop never saw, is shown as a conflict and kept. Clocks are not used for this. If you accept deleting a folder copy that differs, it is first kept encrypted under **Deleted entries**.
 
 ---
 
@@ -252,15 +255,15 @@ The rule everywhere: **it never overwrites or deletes something that differs wit
 | --- | --- | --- |
 | Same entry differs between this laptop and the folder or file | "differs", the variable names that were added, removed or changed, and which side is newer | Take incoming (receive), or overwrite the folder copy (send). Your replaced copy is kept in History |
 | A file already exists in the project folder and differs | The names that differ | Overwrite (old file kept encrypted), or leave it |
-| Deleted on the other laptop, but changed here since | "deleted", with the reason | Delete it here too, or keep it |
-| You deleted it, but it was changed on the other laptop since | "deleted", with the reason | Bring it back, or leave it deleted |
+| Deleted on the other laptop, but this copy holds work that laptop never had (an edit, a rename or a move, even with an older timestamp) | "deleted", with the reason | Delete it here too (kept under Deleted), or keep it |
+| You deleted it, but the other laptop has work you never had, or brought it back | "deleted", with the reason | Bring it back, or leave it deleted |
 | Deleted on the other laptop, and you are sending | "waiting" | Receive first |
-| You deleted it, but the folder copy was changed later | "deleted", with the reason | Delete it from the folder anyway, or leave it |
+| You deleted it, but the folder copy holds work you never had | "deleted", with the reason | Delete it from the folder anyway (the copy is kept under Deleted), or leave it |
 | Project folder missing on this laptop | "folder not found" with the first missing folder | Choose the folder for that project, or clone it first |
 | A folder on the way is a symlink or junction | "error" | Fix the path; the tool will not follow links |
 | Wrong passphrase, damaged or tampered file | A clear error; nothing imported | Check the passphrase, re-copy the file |
 
-"Newer" is decided from timestamps recorded in each entry. A badly wrong clock on one laptop can make a change look older or newer than it is. The conflict is still shown, never silently applied.
+Whether a deletion applies is decided by what the deleting laptop provably had, not by clocks. Timestamps are only used to say which side looks newer in a "differs" row, where a wrong clock can mislead but never causes a silent overwrite. Deletion markers written by the previous version (they only record content, name and project) are still read: they delete silently only when those match, and ask otherwise; a file name or location change cannot be seen by them.
 
 ---
 
@@ -360,7 +363,9 @@ These are the honest edges of a small local tool.
 - Deleted entries and old versions are kept (encrypted, including their names and projects) until you delete them for good.
 - The run token is printed in the terminal. Anyone who can read that terminal, or your processes, as you could use it while the app runs. A single trusted user is assumed.
 - There is no HTTPS. It is loopback only, by design.
-- Timestamps decide "newer". A wrong clock can mislead, but every conflict is still shown to you.
+- Timestamps only label which side looks newer in a "differs" row. A wrong clock can mislead that label, but every conflict is still shown to you. Deletions do not use clocks.
+- A deletion marker holds up to 64 fingerprints of earlier versions (one-way hashes). They reveal nothing readable, but they are kept after "Delete for good" so sync keeps working.
+- Replaced-file backups made by Restore can only be matched to an entry by project and file name, so a backup that could belong to two entries is never removed automatically.
 - Entries saved by an early version (a single folder name instead of a path) still restore, but a rescan will list the same file as new. Delete the older entry if you do not want both.
 
 ---
@@ -388,7 +393,7 @@ These are the honest edges of a small local tool.
 npm test
 ```
 
-Runs 56 tests with Node's built-in test runner. Only made-up data is used. They cover:
+Runs 71 tests with Node's built-in test runner. Only made-up data is used. They cover:
 
 - **Crypto:** round trip, wrong passphrase, every single flipped byte detected, truncated and wrong-type data, hostile KDF cost, wiped keys.
 - **Server protections:** missing or wrong token, wrong `Host` (DNS rebinding), cross-origin requests, form content types, oversized bodies, security headers, lockout after wrong passphrases, locked vault, idle auto-lock, values never in listings, logs or file names on disk.
@@ -396,6 +401,8 @@ Runs 56 tests with Node's built-in test runner. Only made-up data is used. They 
 - **Full moves:** laptop A to laptop B through a shared folder and through an export file (two temporary folders), a different passphrase refused, tampered files refused, conflicts never applied silently.
 - **Projects:** nested folders with spaces, two projects with the same name kept apart, restore into a second root, different grouping with user-chosen folders, symlinked parents refused, every left-out file reported, scan limits.
 - **History and deletes:** version list and restore (and undo), per-entry isolation, cap, deleted entries, undelete, delete sync through a folder and through a file, stale exports unable to resurrect an entry, every delete-versus-edit conflict, tampered or hostile deletion markers.
+- **Deletion rules:** an independent edit with an older timestamp or a slow clock is never deleted silently (pull, push and export file), metadata-only edits are asked about, an out-of-date copy is still deleted without a prompt, an undelete is never deleted again, old markers still work, hostile markers are rejected, a differing folder copy is kept before it is unlinked.
+- **Delete for good:** earlier versions and matching backups are removed with the entry, never for a live id, another entry or another deleted copy; leftovers from older purges are listed and only removed on request.
 
 ---
 
@@ -426,7 +433,8 @@ Every path needs the `X-Courier-Token` header. Everything except `status`, `crea
 | `GET /api/entries/:id/content` | the file itself (on explicit request) |
 | `POST /api/entries/:id/restore` | write the file into a folder (confirmation needed to replace) |
 | `GET /api/entries/:id/versions`, `.../versions/:vid/content`, `POST .../versions/:vid/restore`, `DELETE .../versions/:vid` | version browser |
-| `GET /api/trash`, `POST /api/trash/:tid/restore`, `DELETE /api/trash/:tid` | deleted entries |
+| `GET /api/trash`, `POST /api/trash/:tid/restore`, `DELETE /api/trash/:tid` | deleted entries (purging also removes the entry's earlier versions) |
+| `GET /api/leftovers`, `DELETE /api/leftovers/:id` | older versions left behind by earlier purges |
 | `PUT /api/folder`, `PUT /api/projects-root` | remember the two folder paths |
 | `POST /api/transfer/push`, `/api/transfer/pull` | synced folder route |
 | `POST /api/export`, `POST /api/import` | export file route |
